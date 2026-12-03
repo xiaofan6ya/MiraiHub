@@ -190,6 +190,12 @@ tests/*
 !tests/test_gateway_reliability_pool.py
 !tests/test_gateway_reliability_dispatch.py
 !tests/test_gateway_reliability_models.py
+# Tabbit synthetic platform and HTTP regression suites
+!tests/test_tabbit_client.py
+!tests/test_tabbit_protocol.py
+!tests/test_tabbit_gateway.py
+!tests/test_tabbit_accounts.py
+!tests/test_tabbit_http.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 

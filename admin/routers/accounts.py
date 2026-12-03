@@ -116,6 +116,16 @@ def _parse_backup_records(text: str) -> list[dict]:
 
 def _platform_import_module(storage: str):
     """懒加载非 WorkBuddy 平台的 import_batch 函数（避免顶层循环依赖）。"""
+    # Platform modules can declare their importer without adding a name here.
+    try:
+        from admin.platform import registry
+        spec = registry.spec_for_storage((storage or "").lower())
+        target = ((spec.extra or {}).get("import_module") if spec is not None else "")
+        if target:
+            import importlib
+            return importlib.import_module(target)
+    except Exception:  # noqa: BLE001 - fall back to the historical mapping
+        pass
     mapping = {
         "trae": "admin.platform.trae.services.accounts",
         "qoder": "admin.platform.qoder.services.accounts",
@@ -1420,7 +1430,24 @@ def clear_account_cooldown(acc_id: int,
 
 
 @router.post("")
-def add_account(body: AccountIn, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+def add_account(body: AccountIn, request: Request, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    # Keep credential parsing inside the platform-declared importer.
+    storage = (request.headers.get("x-platform") or "").split(":")[0].strip().lower()
+    if storage:
+        try:
+            from admin.platform import registry
+            spec = registry.spec_for_storage(storage)
+            target = (spec.extra or {}).get("import_module") if spec is not None else ""
+            if target:
+                mod = _platform_import_module(storage)
+                account, created = mod.import_manual(db, body.auth_json, name=body.name or "")
+                return {"id": account.id, "name": account.name, "ok": True,
+                        "duplicated": not created, "verified": True,
+                        "message": "已通过平台凭证验证"}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(400, detail=str(exc)[:300]) from exc
     body.auth_json = _decode_or_400(body.auth_json)
     # 第一道：只收「auth 之后的授权 JSON」，非凭证一律 400
     _reject_non_credential(body.auth_json)
