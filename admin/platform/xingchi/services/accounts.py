@@ -779,6 +779,16 @@ def upsert(db, record: dict) -> tuple[Account, bool]:
             fresh.balance_remain = fresh.balance_total = balance
         if created and record.get("status"):
             fresh.status = record["status"]
+        elif not created and record.get("status") == "active" and (
+                _load(fresh).get("site_status") == "banned"):
+            # 边封边蹬的 disable 是可逆停用：它把 status 置 disabled 并打上
+            # site_status=banned，之后同 uid 重新导入/建号就是「恢复这个号」。
+            # 只认这条明确的可逆标记；其它停用原因（手工禁用、熔断）不被
+            # 一条掉 status=active 的导入记录悄悄复活。
+            fresh.status = "active"
+            info.pop("site_status", None)
+            info.pop("ban_reason", None)
+            fresh.auth_json = json.dumps(info, ensure_ascii=False)
         db.add(fresh)
         db.commit()
         return fresh
