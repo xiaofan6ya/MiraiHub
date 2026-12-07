@@ -844,9 +844,8 @@ def _float_balance(acc: Account) -> float:
 def _run_refresh_balance() -> dict:
     """Share bounded observations and low-balance maintenance with the worker.
 
-    定时余额刷新现在由 services/balance.py 统一承载：它自带每账号刷新预留、
-    账号锁内的轮换凭据落盘，以及取消/就绪代次门闩。这里只做委托，
-    不再保留另一套独立的轮询循环，避免两处各自写凭据。
+    定时余额刷新由 services/balance.py 统一承载（每账号刷新预留、账号锁内的
+    轮换凭据落盘、取消与就绪代次门闩）。这里只做委托，不再保留第二套轮询。
     """
     from admin.lifecycle import get_lifecycle
     from admin.platform.xingchi.services import balance
