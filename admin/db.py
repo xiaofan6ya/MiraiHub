@@ -1,5 +1,6 @@
 """SQLAlchemy 引擎 / 会话 / Base，并负责建库建表。"""
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -25,8 +26,12 @@ def _quote_db_name(name: str) -> str:
     """库名（来自配置）去除反引号转义后安全引用。"""
     return name.replace("`", "").replace("\\", "").strip()
 
+_connect_args = {}
+if settings.DATABASE_URL.startswith('mysql+pymysql:'):
+    _connect_args = dict(connect_timeout=5, read_timeout=30, write_timeout=15)
 engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
-                        pool_timeout=30, pool_size=20, max_overflow=40, future=True)
+                        pool_timeout=30, pool_size=20, max_overflow=40,
+                        connect_args=_connect_args, future=True)
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")
     def _sqlite_pragmas(connection, _record):
@@ -34,6 +39,63 @@ if engine.dialect.name == "sqlite":
         connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("PRAGMA synchronous=NORMAL")
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+# ---------------------------------------------------------------------------
+# 定时任务专用连接池
+# ---------------------------------------------------------------------------
+#
+# 为什么单独一个池：定时任务（每日签到 / 成长任务 / 保活）本来就是跑在
+# `wb-scheduler` 守护线程里，不是独立进程 —— 但线程模型下它和对话共用**同一个
+# engine**，也就共用同一个连接池（pool_size=20 + max_overflow=40）。
+#
+# 一次签到要逐个账号开 session 写入，实测能把池子占满；对话请求随后卡在
+# `pool_timeout=30` 上拿不到连接，前端看到的就是 SSE 首字节一直不来。
+# 这不是"线程够不够"的问题，是"池子有没有分家"的问题。
+#
+# 独立池（3 + 2）之后：签到最多占 5 个连接，对话的 60 个基本不受影响；
+# 仍然是同一进程、同一条线程，不多开端口、不多开进程。
+#
+# SQLite 下收益有限（WAL 允许多读一写，瓶颈在文件锁不在池大小），但不有害；
+# 真正解决问题场景是 MySQL —— 那里的池大小才是硬约束。
+_SCHEDULER_POOL = max(1, int(os.getenv("ADMIN_SCHEDULER_DB_POOL", "3") or 3))
+_SCHEDULER_OVERFLOW = max(0, int(os.getenv("ADMIN_SCHEDULER_DB_OVERFLOW", "2") or 2))
+
+scheduler_engine = create_engine(
+    settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
+    pool_timeout=15, pool_size=_SCHEDULER_POOL,
+    max_overflow=_SCHEDULER_OVERFLOW, connect_args=_connect_args, future=True)
+if scheduler_engine.dialect.name == "sqlite":
+    @event.listens_for(scheduler_engine, "connect")
+    def _scheduler_sqlite_pragmas(connection, _record):
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA busy_timeout=30000")
+        connection.execute("PRAGMA synchronous=NORMAL")
+
+SchedulerSessionLocal = sessionmaker(bind=scheduler_engine, autoflush=False,
+                                     expire_on_commit=False)
+
+# Heavy dashboard reads have their own small pool. A slow scan must not take
+# the last connection needed to admit or settle a conversation.
+_stats_connect_args = {}
+if engine.dialect.name == "mysql" and engine.dialect.driver == "pymysql":
+    _stats_connect_args = dict(connect_timeout=3, read_timeout=10, write_timeout=5)
+stats_engine = create_engine(
+    settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
+    pool_size=2, max_overflow=0, pool_timeout=1,
+    connect_args=_stats_connect_args, future=True)
+if stats_engine.dialect.name == "sqlite":
+    @event.listens_for(stats_engine, "connect")
+    def _stats_sqlite_pragmas(connection, _record):
+        connection.execute("PRAGMA busy_timeout=1000")
+
+StatsSessionLocal = sessionmaker(bind=stats_engine, autoflush=False,
+                                expire_on_commit=False)
+
+
+def get_stats_db():
+    with StatsSessionLocal() as db:
+        yield db
 
 
 def is_locked_error(exc) -> bool:
@@ -185,6 +247,8 @@ def init_db() -> bool:
         #
         # 实测：`api_keys` 缺 aggregate / account_ids 两项时，
         # GET /api/keys → 500 Internal Server Error。
+        # Legacy keys predate this flag and retain their original routing.
+        # New ORM/API creations explicitly default to False.
         _ensure_column("api_keys", "aggregate", "BOOLEAN", "DEFAULT 1")
         _ensure_column("api_keys", "account_ids", "TEXT", "")
 
@@ -316,6 +380,9 @@ def init_db() -> bool:
         # 修复历史脏数据：负倍率曾经把 `api_keys.credit_used` 反向冲成负数
         # （issue #78，「已用 -61.754 / 剩余 1561.75 / 使用率 -4.1%」）。
         _repair_negative_key_credits()
+        # 修复历史脏数据：`0000-00-00 00:00:00` 会被 pymysql 读成字符串，
+        # 让 `row.created_at.isoformat()` 直接 AttributeError（模型配置页 500）。
+        _normalize_zero_datetimes()
         # 迁移：视频任务表（OpenAI /v1/videos 的对外 ID ↔ 上游任务 + 账号）。
         # 老库没有这张表时 create_all 会建；此处只为「表已存在但缺字段」的
         # 半升级状态兜底（历史版本曾在同一路径上改过列）。
@@ -565,6 +632,52 @@ def _repair_negative_key_credits() -> None:
                            "账号余额请用「同步余额」拉上游真值覆盖", fixed)
     except Exception as e:  # noqa: BLE001 - 数据修复失败不该阻塞启动
         logger.warning("负数「已用额度」修复失败（不影响启动）：%s", e)
+
+
+def _normalize_zero_datetimes() -> None:
+    """把 ``0000-00-00 00:00:00`` 收敛成 NULL（幂等，只扫小表）。
+
+    ## 为什么必须修（2026-12-09「模型配置页 500」）
+
+    非严格模式的 MySQL 允许把解析不出来的值写成零值日期（历史导入用过
+    不带列名的 `INSERT ... SELECT`，列错位后时间戳列就吃了 0）。pymysql 的
+    `convert_datetime` **解析失败时不抛异常，原样返回字符串**，于是：
+
+        row.created_at              # 声明是 DateTime，实际是 str
+        row.created_at.isoformat()  # AttributeError -> 500
+        # 'str' object has no attribute 'isoformat'
+
+    线上 `model_configs` 79 行中招；同一份脏数据只影响「正好翻到那一页」的
+    接口，报错看起来像随机故障，所以这里在启动时一次性收敛。
+
+    ## 判定为什么用 `YEAR(col)=0`
+
+    不写成 ``col = '0000-00-00 00:00:00'``：开了 `NO_ZERO_DATE` 的实例连
+    **比较**都会报 1525（Incorrect DATETIME value），修数据的语句不该被同一份
+    脏数据卡住。`YEAR()` 对零值日期返回 0、对 NULL 返回 NULL，两者都好区分。
+
+    只扫「行数可控」的表。`usage_logs` 这种千万级表在本函数里不做全表扫描，
+    需要时用 `scripts/repair_model_configs.py` 那类脚本在维护窗口跑。
+    """
+    targets = ("model_configs", "accounts", "api_keys", "schedules", "video_tasks")
+    if engine.dialect.name == "sqlite":
+        return  # SQLite 没有零值日期，直接跳过
+    for table in targets:
+        if not _IDENT_RE.match(table):
+            continue
+        for column in ("created_at", "updated_at"):
+            try:
+                with engine.begin() as conn:
+                    result = conn.execute(text(
+                        f"UPDATE `{table}` SET `{column}` = NULL "
+                        f"WHERE `{column}` IS NOT NULL AND YEAR(`{column}`) = 0"))
+                    fixed = int(getattr(result, "rowcount", 0) or 0)
+                if fixed:
+                    logger.warning("%s.%s 有 %d 行零值日期（0000-00-00），已收敛成 NULL",
+                                   table, column, fixed)
+            except Exception as e:  # noqa: BLE001 - 修数据失败不该阻塞启动
+                logger.warning("%s.%s 零值日期清理失败（不影响启动）：%s",
+                               table, column, e)
 
 
 def _ensure_column(table: str, col: str, col_type: str, default: str = ""):

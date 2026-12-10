@@ -26,6 +26,9 @@ datas = [(str(root / 'admin/static'), 'admin/static'),
          # 「trae 目录加载失败」——不影响启动，但模型列表会缺兜底数据。
          (str(root / 'admin/platform/trae/data'), 'admin/platform/trae/data'),
          (str(root / 'turing_helper.js'), '.'),
+         # 配置模板：客户端版没有仓库目录，靠它才知道"这版新增了哪些开关"。
+         # 漏打包不致命（env_sync 找不到模板就跳过），但用户就永远看不到新配置。
+         (str(root / '.env.example'), '.'),
          (str(root / 'desktop/version.json'), 'desktop'),
          (str(root / 'desktop/apply-update.ps1'), 'desktop'),
          (str(root / 'desktop/assets/app.svg'), 'desktop/assets'),

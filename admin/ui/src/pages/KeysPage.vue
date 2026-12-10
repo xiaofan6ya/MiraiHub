@@ -159,7 +159,7 @@ function emptyDraft(): KeyFormDraft {
     creditLimit: '',
     maxConcurrent: '',
     ratePerMinute: '',
-    aggregate: true,
+    aggregate: false,
     platform: '',
     accountIds: [],
     resetUsed: false,

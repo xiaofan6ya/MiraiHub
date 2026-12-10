@@ -210,14 +210,17 @@ async function onImportFilesPicked(event: Event): Promise<void> {
   importReading.value = true
   try {
     const added: ImportTextFile[] = []
+    let totalBytes = importFiles.value.reduce((sum, file) => sum + file.size, 0)
     for (const file of list) {
-      // 上限 8MB：客户端 .info 通常 2~8KB，超过这个量级的一定不是凭证。
-      if (file.size > 8 * 1024 * 1024) {
+      // JSONL backups can contain thousands of credentials. Bound the whole
+      // selection rather than treating every large backup as an invalid file.
+      if (totalBytes + file.size > 32 * 1024 * 1024) {
         toast.error(t('page.accounts.importFileTooBig', { name: file.name }))
         continue
       }
       try {
         added.push({ name: file.name, size: file.size, text: await file.text() })
+        totalBytes += file.size
       } catch {
         toast.error(t('page.accounts.importFileUnreadable', { name: file.name }))
       }

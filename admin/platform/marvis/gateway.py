@@ -159,8 +159,25 @@ def _error_payload(exc: client.UpstreamError,
                           else "1000007")
         message = _quota_tight_message(shown_code, notes)
         family = "quota"
+    elif (exc.kind == "upstream_internal"
+          and int(getattr(exc, "request_bytes", 0) or 0) > 0):
+        # 体积型上游 5xx（2026-12-08 线上）：上游 RPC 层装不下这条请求，
+        # 同号重发、换账号都是同一个结果 ⇒ 说真话，别让用户去等它自己好。
+        size = int(getattr(exc, "request_bytes", 0) or 0)
+        status = 413
+        code = "context_too_large"
+        err_type = "invalid_request_error"
+        message = (
+            "请求体 %.2f MB 超过上游 Marvis 的 RPC 上限（约 %.1f MB）：上游在它自己"
+            "的依赖服务上把这条请求判死（上游 %s），网关已经停止重试 —— 同一份 body"
+            "重发、换账号、换 Key 都是同一个结果。这是**这段对话的历史太长**，"
+            "不是账号、额度或上游故障。处理：① 新开一个会话；② 或让客户端压缩历史"
+            "（只带最近几轮 + 已确认的结论），把请求体降到 %.1f MB 以下再发。"
+            "原始信息：%s"
+            % (size / 1048576.0, _rpc_body_limit() / 1048576.0,
+               upstream_code or "5104002", _rpc_body_limit() / 1048576.0,
+               exc.message))
     elif exc.kind == "upstream_internal":
-        # 上游服务端内部错误：换号只会把整池的 err_count 写满，与账号无关。
         status = 502
         code = "upstream_internal_error"
         err_type = "upstream_internal"
@@ -434,6 +451,37 @@ MAX_BODY_ENV = "MIRAIHUB_MARVIS_MAX_BODY_BYTES"
 DEFAULT_MAX_BODY_BYTES = 256 * 1024 * 1024   # 256 MiB：给长对话留足空间
 #: 旧名字保留，避免外部脚本 / 历史代码引用时炸掉。
 MAX_BODY_DEFAULT_BYTES = DEFAULT_MAX_BODY_BYTES
+
+# ---------------------------------------------------------------------------
+# 上游 RPC 层的**实测**体积判据（2026-12-08 线上）
+# ---------------------------------------------------------------------------
+#
+#     acc=465 单号，同一模型、同一出口，只改体积：
+#
+#       4,787,851 B / 1090 条 -> 5104002（456 次，同号重试 0 次成功）
+#          52,358 B / 1100 条 -> 200
+#          61,858 B / 1300 条 -> 200
+#
+# 条数不是判据（1300 条小消息照过），体积才是。所以「体积极大的上游 5xx」
+# 属于**确定性失败**：同一份 body 重发多少次都是同一个答案，重试只是在
+# 客户端面前多耗 3~5 秒，并且把「历史太长」误报成「上游抖动、等一两分钟」。
+#
+# ⚠ 这个值**只用来决定要不要重试**，不用来拒请求 —— 首发永远放行，
+#   否则会把 3.7 MB 这类历史上真能过的大对话一起挡掉（见上面 MAX_BODY 段）。
+#   环境变量 `MIRAIHUB_MARVIS_RPC_BODY_LIMIT` 可覆盖；0 / 负数 = 关闭该判据。
+RPC_BODY_LIMIT_ENV = "MIRAIHUB_MARVIS_RPC_BODY_LIMIT"
+DEFAULT_RPC_BODY_LIMIT = 4_718_592          # 4.5 MiB
+
+
+def _rpc_body_limit() -> int:
+    """上游 RPC 体积判据（字节）；`<= 0` 表示不启用（任何体积都照常重试）。"""
+    raw = str(os.environ.get(RPC_BODY_LIMIT_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_RPC_BODY_LIMIT
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_RPC_BODY_LIMIT
 
 
 def _max_body_bytes() -> int:
@@ -2272,6 +2320,21 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 重试上限按码分开：`5100007`（服务端严重报错）1 次够；
                     # `5104002`（上游 RPC 依赖报错）是抖动型，给 2 次。
                     if _is_upstream_internal(exc):
+                        # 体积型 5xx：上限在上游 RPC 层，重发是同一个答案。
+                        # 只在**超限**时跳过重试（首发已经发出去了，不额外拒请求），
+                        # 记下真实体积给 `_error_payload` 出 413 的可操作文案。
+                        _size = len(json.dumps(body, ensure_ascii=False).encode())
+                        _limit = _rpc_body_limit()
+                        if _limit > 0 and _size > _limit:
+                            exc.request_bytes = _size        # type: ignore[attr-defined]
+                            logger.warning(
+                                "Marvis 上游内部错误源自体积（%.2f MB > %.2f MB），"
+                                "不再同号重试 acc=%s code=%s（上限在上游 RPC 层，"
+                                "重发只会得到同一个答案）",
+                                _size / 1048576.0, _limit / 1048576.0,
+                                int(account.id or 0),
+                                "5104002" if _is_rpc_internal(exc) else "5100007")
+                            raise
                         limit = (RPC_INTERNAL_RETRIES if _is_rpc_internal(exc)
                                  else INTERNAL_RETRIES)
                         if internal_retries < limit:

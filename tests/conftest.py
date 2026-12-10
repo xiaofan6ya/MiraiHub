@@ -1,4 +1,4 @@
-"""Keep deployment device-identity switches out of the test process.
+"""Isolate database, Redis and device identity from the deployment.
 
 ``admin.config`` loads the repository ``.env`` on import, so a deployment that
 enabled ``QIMEI_SNAPSHOT_PATH`` / ``QIMEI_MANAGED_IDENTITY`` / a generator route
@@ -8,10 +8,27 @@ set them explicitly (``patch.dict`` / ``setUp``); everything else starts clean.
 from __future__ import annotations
 
 import os
+import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
-#: 只清「部署开关」：数据库、账号、日志之类的配置照常从 .env 生效。
+# Set these before collection imports admin.config (which loads deployment .env).
+# setdefault is unsafe: an earlier module may already have loaded the real URL.
+_TEST_STATE = Path(tempfile.mkdtemp(prefix="wb2api-pytest-"))
+_TEST_DATABASE = "sqlite:///" + (_TEST_STATE / "test.sqlite3").as_posix()
+os.environ["ADMIN_DATABASE_URL"] = _TEST_DATABASE
+os.environ["ADMIN_REDIS_URL"] = "redis://127.0.0.1:1/15"
+
+# Refuse collection if a plugin imported deployment settings before this file.
+_loaded_config = sys.modules.get("admin.config")
+if _loaded_config is not None:
+    if _loaded_config.settings.DATABASE_URL != _TEST_DATABASE:
+        raise pytest.UsageError(
+            "admin.config loaded before test isolation; restart pytest in a fresh process")
+
+#: 这些设备开关也不继承部署配置；数据库和 Redis 已在上方隔离。
 _SWITCHES = (
     "QIMEI_STATE_DIR",
     "QIMEI_TABLE_PATH",
@@ -65,3 +82,47 @@ def _deployment_env_isolation():
     finally:
         _clear()
         os.environ.update(saved)
+
+
+def _reset_xingchi_gates() -> None:
+    """清掉星驰的**进程级**闸门状态。
+
+    `site_gate` 的限流退避、控制面熔断、上游错误计数都是模块级全局量：
+    前面某个用例模拟了上游失败，后面用例调 `_forward` 就会先撞上 429，
+    表现成「单跑绿、一起跑红」。测试之间必须隔离这类全局状态。
+    """
+    try:
+        from admin.platform.xingchi.services import site_gate
+
+        site_gate.reset()
+    except Exception:  # noqa: BLE001 - 平台被裁剪时不影响其它用例
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _xingchi_gate_isolation():
+    _reset_xingchi_gates()
+    yield
+    _reset_xingchi_gates()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _xingchi_runtime_switches_off():
+    """默认关掉星驰的两个「运行时闸门」，让既有用例保持原来的时序。
+
+    · `XINGCHI_FIRST_BYTE_SECONDS=0` 关首字节闸：否则合成响应对象的首块会被
+      提前读走，`_relay` 的既有读写断言全部错位。
+    · `XINGCHI_RATE_BACKOFF=0` 关限流退避：用例里一次跑十几个「上游失败」，
+      累计到 3 条就会触发全局退避，后面的 `_forward` 变成 `await sleep`，
+      合成 barrier 直接超时 —— 表现成 `read after terminal` 这类假失败。
+
+    两个闸门本身各有用例（`test_xingchi_first_byte_gate.py` /
+    `test_xingchi_site_gate.py`），那里会显式把开关打开。
+    """
+    os.environ["XINGCHI_FIRST_BYTE_SECONDS"] = "0"
+    os.environ["XINGCHI_RATE_BACKOFF"] = "0"
+    try:
+        yield
+    finally:
+        os.environ.pop("XINGCHI_FIRST_BYTE_SECONDS", None)
+        os.environ.pop("XINGCHI_RATE_BACKOFF", None)

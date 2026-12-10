@@ -764,7 +764,7 @@ describe('KeysPage 创建 / 编辑抽屉', () => {
       group_id: 3,
       platform: 'trae',
       account_ids: [12],
-      aggregate: true,
+      aggregate: false,
     })
     // 成功弹窗只出现一次完整 Key，点「完成」后列表刷新
     expect(bodyText()).toContain('Key 已创建')

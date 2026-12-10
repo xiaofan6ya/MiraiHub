@@ -94,12 +94,23 @@ class UpstreamError(Exception):
             return {}
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    # 显式空 ProxyHandler：容器里可能有 http_proxy，走上游会绕丢。
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
+    """构造 opener。`proxy` 为空时**显式禁用**系统代理（保持旧行为）。
+
+    为什么要能传：站点按**出口 IP** 限流，48 个号共用一个本机出口时，
+    轮号轮得再勤也绕不过那一层（2026-12-09 归因）。代理由
+    `admin.proxy_egress.resolve()` 按账号挑，调用方传进来即可。
+    传空仍走 `ProxyHandler({})`：容器里的 `http_proxy` 不能被顺手用上。
+    """
+    text = (proxy or "").strip()
+    if not text:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers = urllib.request.ProxyHandler({"http": text, "https": text})
+    return urllib.request.build_opener(handlers)
 
 
-def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None):
+def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None,
+                proxy: str = ""):
     """发起流式请求，返回原始 HTTPResponse（调用方负责关闭）。
 
     `timeout` 是**单次 socket 操作**的上限，也就是「上游多久没动静算超时」。
@@ -114,7 +125,8 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        resp = _opener().open(req, timeout=stream_idle_seconds() if timeout is None else timeout)
+        resp = _opener(proxy).open(
+            req, timeout=stream_idle_seconds() if timeout is None else timeout)
         return resp
     except urllib.error.HTTPError as exc:
         raw = ""
@@ -125,7 +137,8 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None
         raise UpstreamError(exc.code, raw, url=BASE + path) from None
 
 
-def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dict:
+def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0,
+              proxy: str = "") -> dict:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(BASE + path, data=data, method="POST")
     req.add_header("Authorization", "Bearer " + key)
@@ -133,7 +146,7 @@ def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dic
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        with _opener().open(req, timeout=timeout) as resp:
+        with _opener(proxy).open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         raw = ""
@@ -144,7 +157,8 @@ def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dic
         raise UpstreamError(exc.code, raw, url=BASE + path) from None
 
 
-def _get_json(path: str, key: str, *, timeout: float = 30.0) -> dict:
+def _get_json(path: str, key: str, *, timeout: float = 30.0,
+              proxy: str = "") -> dict:
     """带 Codex 指纹的 GET，返回解析后的 JSON 对象。"""
     req = urllib.request.Request(BASE + path, method="GET")
     req.add_header("Authorization", "Bearer " + key)
@@ -152,7 +166,7 @@ def _get_json(path: str, key: str, *, timeout: float = 30.0) -> dict:
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        with _opener().open(req, timeout=timeout) as resp:
+        with _opener(proxy).open(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         return payload if isinstance(payload, dict) else {}
     except urllib.error.HTTPError as exc:
@@ -235,14 +249,14 @@ def catalog_models(payload: dict) -> list[dict]:
     return rows
 
 
-def list_models(key: str, *, timeout: float = 30.0) -> list[dict]:
+def list_models(key: str, *, timeout: float = 30.0, proxy: str = "") -> list[dict]:
     """模型清单。优先读 Codex 目录（带上下文/思考档位），失败再退回普通接口。"""
     payload: dict = {}
     if CODEX_CLIENT_VERSION:
         try:
             payload = _get_json(
                 "/v1/models?client_version=" + quote(CODEX_CLIENT_VERSION),
-                key, timeout=timeout,
+                key, timeout=timeout, proxy=proxy,
             )
         except UpstreamError as exc:
             if exc.status not in (400, 404, 405, 422):
@@ -251,5 +265,5 @@ def list_models(key: str, *, timeout: float = 30.0) -> list[dict]:
     if isinstance(payload.get("models"), list):
         return catalog_models(payload)
     plain = payload if isinstance(payload.get("data"), list) else _get_json(
-        "/v1/models", key, timeout=timeout)
+        "/v1/models", key, timeout=timeout, proxy=proxy)
     return plain.get("data") or []

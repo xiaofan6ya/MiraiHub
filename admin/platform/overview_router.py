@@ -29,7 +29,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute
 from admin.models import Account, ApiKey, ModelConfig, UsageLog
 from admin.platform import registry
 from admin.platform import scope as platform_scope
@@ -37,7 +38,7 @@ from admin.security import require_admin
 
 logger = logging.getLogger("admin.overview")
 
-router = APIRouter(prefix="/api/overview", tags=["overview"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/overview", tags=["overview"])
 
 #: 视为「成功」的 error_kind（与 routers/stats.py 保持一致）
 _OK_KINDS = ("", "success")

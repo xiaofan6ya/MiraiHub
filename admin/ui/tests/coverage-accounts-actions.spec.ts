@@ -10,6 +10,7 @@ import RowActions from '@/components/data/RowActions.vue'
 import * as accountsApi from '@/api/accounts'
 import * as addApi from '@/api/account-add'
 import * as httpApi from '@/api/http'
+import * as exportFiles from '@/platform/exportFile'
 import { usePlatformStore } from '@/stores/platform'
 import type { AccountItem } from '@/api/accounts'
 import type { PlatformSpec } from '@/api/platforms'
@@ -503,6 +504,29 @@ describe('AccountsPage · 批量选择与工具条', () => {
     await waitFor(() => exportAccountsAsync.mock.calls.length > 0, '导出请求')
     expect(exportAccountsAsync).toHaveBeenCalledWith({ ids: [2] }, true)
     await waitFor(() => Boolean(wrapper.find('.acc-jobbar').exists()), '导出任务条')
+  })
+
+  it('任务完成后保存文件，页面保留真实路径并可打开所在文件夹', async () => {
+    const save = vi.spyOn(exportFiles, 'saveExportedFile').mockResolvedValue({
+      kind: 'desktop', token: 'file-token', filename: 'backup.jsonl',
+      path: 'C:/Users/Test/Downloads/backup.jsonl', directory: 'C:/Users/Test/Downloads',
+      size: 100, count: 1, skipped: 0,
+    })
+    const reveal = vi.spyOn(exportFiles, 'revealSavedExport').mockResolvedValue(true)
+    try {
+      http.mockResolvedValue(jobSnapshot({ status: 'finished', result: { file_token: 'file-token', filename: 'backup.jsonl', count: 1, skipped: 0 } }))
+      const { wrapper } = await mountPage()
+      await checkCard(wrapper, 0)
+      await clickBulk(wrapper, '导出选中')
+      await waitFor(() => Boolean(dialogEl()), '导出确认框')
+      await clickDialogButton('确认导出')
+      await waitFor(() => wrapper.text().includes('C:/Users/Test/Downloads/backup.jsonl'), '导出保存位置')
+      expect(save).toHaveBeenCalledWith({ token: 'file-token', filename: 'backup.jsonl', count: 1, skipped: 0 }, { throwIfFailed: true })
+      const panel = wrapper.get('[data-testid="export-file-status"]')
+      await panel.findAll('button').find(button => button.text().includes('打开所在'))!.trigger('click')
+      await settle()
+      expect(reveal).toHaveBeenCalled()
+    } finally { save.mockRestore(); reveal.mockRestore() }
   })
 })
 

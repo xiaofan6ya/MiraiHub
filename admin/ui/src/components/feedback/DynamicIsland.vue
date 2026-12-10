@@ -131,6 +131,16 @@ function escape(event: KeyboardEvent) {
 function hover() {
   if (!expanded.value && active.value?.keepAliveOnHover) props.queue.pause('hover')
 }
+function runAction(): void {
+  const item = active.value
+  if (!item?.action) return
+  try {
+    const result = item.action.run()
+    props.queue.dismiss(item.id)
+    void Promise.resolve(result).catch(() => props.queue.api.error(t('page.accounts.exportOpenFailed')))
+  }
+  catch { props.queue.api.error(t('page.accounts.exportOpenFailed')) }
+}
 watch(() => active.value?.id, async () => {
   await nextTick()
   if (surface.value?.matches(':hover')) hover()
@@ -181,6 +191,7 @@ onBeforeUnmount(() => {
               <span v-if="pending" class="island-pending" :aria-label="t('island.pending', { count: pending })">+{{ pending }}</span>
               <ChevronDown :size="14" class="island-chevron" aria-hidden="true" />
             </button>
+            <button v-if="active?.action" type="button" class="island-control island-action" @click="runAction">{{ active.action.label }}</button>
             <button v-if="active?.closable" type="button" class="island-control island-dismiss" :aria-label="t('common.close')" @click="queue.dismiss(active.id)"><X :size="15" /></button>
           </div>
           <div :id="panelId" class="island-panel" :inert="!expanded" :aria-hidden="!expanded">

@@ -26,6 +26,10 @@ from admin import backend
 from admin.account_binding import scope_accounts
 from admin.config import settings
 from admin.db import get_db
+# `created_at` 必须走 `iso_utc()`：MySQL 的零值日期会让 pymysql 把 DateTime 列
+# 读成 **str**，直接 `.isoformat()` 就是 AttributeError -> 整个列表接口 500
+# （2026-12-09：model_configs 里 79 行 `0000-00-00 00:00:00` 触发）。
+from admin.dtutil import iso_utc
 from admin.models import Account, ModelConfig
 # 模块级导入 registry：`_catalog_of` 要按落库平台分派网关，
 # 那些函数在局部重复 import 容易漏（原来只有 3 处局部导入）
@@ -804,7 +808,7 @@ def list_configs(
                 "official_order": (official_rank_by_platform.get(
                     (m.platform or registry.DEFAULT_PLATFORM).lower(), {})
                     .get(m.model_id)),
-                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "created_at": iso_utc(m.created_at),
             }
             for _e in expanded
             for m in [_e["row"]]

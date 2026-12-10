@@ -29,7 +29,8 @@ _IS_PROD = _APP_ENV == "prod"
 
 
 class Settings:
-    LOG_REQUEST_PAYLOAD = os.getenv("ADMIN_LOG_REQUEST_PAYLOAD", "0") == "1"
+    # Diagnostic capture is opt-in for this process lifetime only.
+    LOG_REQUEST_PAYLOAD = False
     PAYLOAD_MAX_MB = max(1, min(8, int(os.getenv("ADMIN_LOG_PAYLOAD_MAX_MB", "8"))))
     # Admission waits are short; inference also has an absolute end-to-end deadline.
     GATEWAY_WAIT_TIMEOUT = max(0.0, min(30.0, float(os.getenv("ADMIN_GATEWAY_WAIT_TIMEOUT", "15"))))
@@ -369,6 +370,31 @@ class Settings:
     STREAM_WRITE_TIMEOUT = float(os.getenv("ADMIN_STREAM_WRITE_TIMEOUT", "60"))
     #: 连接池等待超时（秒）：池子饱和就快速失败，交给上层退避，而不是无限排队。
     STREAM_POOL_TIMEOUT = float(os.getenv("ADMIN_STREAM_POOL_TIMEOUT", "20"))
+
+    # ---------- 定时任务进程与关停节奏 ----------
+    #
+    # 这几项原来是散落的 `os.getenv`，只能在 `.env` 里调；打包成 EXE/APK 之后
+    # 用户根本没有可编辑的 .env。收进 Settings 之后，后台「设置 → 运行配置」
+    # 就能直接改（见 admin/runtime_settings.py 的 CATALOG）。
+    #
+    # 读取顺序统一为「运行时覆盖 → 环境变量 → 代码默认值」：
+    # `apply_overrides()` 把面板保存的值 setattr 到本单例；没覆盖时就是下面
+    # 解析 .env 得到的值。所以老部署继续在 .env 里调也完全不受影响。
+    #
+    #: 进程内定时调度：auto=有独立调度进程就让位 / 0=对话专用 / 1=强制跑。
+    SCHEDULER_INPROC = (os.getenv("WB_SCHEDULER_INPROC", "auto") or "auto").strip().lower()
+
+    #: 关闭时等待在途工作归零的上限（秒），0 = 不限时。
+    SHUTDOWN_DRAIN_TIMEOUT = float(os.getenv("ADMIN_SHUTDOWN_DRAIN_TIMEOUT", "15"))
+
+    #: uvicorn 关停时等「连接都关完」的上限（秒），0 = 不等。
+    SHUTDOWN_GRACE = int(float(os.getenv("WB_SHUTDOWN_GRACE", "10") or 10))
+
+    #: 停止受理后，排空多久还不归零就强制收尾（秒），0 = 永远等。
+    STOP_WATCHDOG = float(os.getenv("WB_STOP_WATCHDOG", "30"))
+
+    #: 排空进度日志间隔（秒），0 = 不打印。
+    DRAIN_PROGRESS = float(os.getenv("WB_DRAIN_PROGRESS", "5"))
 
     # 登录防爆破：三个维度各自计数，任一到阈值即锁该维度（见 admin/ratelimit.py）
     #   * (IP, 用户名) 对 —— 主维度：攻击者只锁「他的 IP × 他猜的用户名」；

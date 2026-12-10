@@ -289,7 +289,7 @@ describe('UI-M01 current metadata gates', () => {
     expect(batchVisible()).toBe(true)
     for (const label of ['数量', '邮箱位数', '邮箱后缀', '密码', '建号后自动签到 + 建 key']) expect(document.body.textContent).toContain(label)
     clickButton('开始注册'); await settle()
-    expect(posted('/api/xingchi/batch-register')[0]?.[2]).toEqual({ body: { count: 1, email_digits: 10, email_suffix: '@qq.com', password: null, provision: true }, timeoutMs: 30000 })
+    expect(posted('/api/xingchi/batch-register')[0]?.[2]).toEqual({ body: { count: 1, email_digits: 0, email_suffix: '', password: null, provision: true }, timeoutMs: 30000 })
     expect(http).toHaveBeenCalledWith('GET', '/api/accounts/job/synthetic-batch', { signal: expect.any(AbortSignal) })
     expect(wrapper.find('.acc-jobbar').exists()).toBe(true)
   })

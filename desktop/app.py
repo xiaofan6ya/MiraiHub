@@ -286,6 +286,55 @@ def save_port(base: Path, config: dict, port: int) -> None:
     atomic_json(base / "config.json", config)
 
 
+def _env_template_path() -> Path | None:
+    """找 `.env.example`：源码运行时在仓库根，打包后在 `sys._MEIPASS`。"""
+    candidates = []
+    mei = getattr(sys, "_MEIPASS", "")
+    if mei:
+        candidates.append(Path(mei) / ".env.example")
+    candidates.append(Path(__file__).resolve().parent.parent / ".env.example")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def configure_env_file(base: Path) -> list:
+    """客户端版的配置通道：数据目录下的 `.env`。
+
+    为什么客户端要单独做这件事：桌面壳原来只把一小撮常量塞进环境变量
+    （数据库地址、端口、后台口令…），其余全部走代码默认值。结果就是
+    "服务端能在 .env 里调的开关，客户端用户既看不到也调不了" ——
+    升级包换了代码，`%LOCALAPPDATA%\\WorkBuddy2API` 里的数据一动不动，
+    用户永远不知道自己多了哪些选项。
+
+    这里的顺序是刻意的：
+      1. **先加载**已有的 `.env`（不覆盖壳已经算好的数据库/端口/口令）；
+      2. **再补齐**模板里带 `# @new` 的新分节（注释形式，下次启动才可能生效）。
+
+    补进来的全是注释，所以这一步不会改变任何运行时行为；它的价值是让用户
+    在数据目录里就能看见"这版新增了什么开关"。
+    """
+    env_file = base / ".env"
+    template = _env_template_path()
+    try:
+        from admin import env_sync
+    except Exception:  # noqa: BLE001 - 配置便利不该挡住启动
+        return []
+    applied: list[str] = []
+    try:
+        applied = env_sync.load_into_environ(env_file, override=False)
+    except Exception:  # noqa: BLE001
+        applied = []
+    if template is not None:
+        try:
+            env_sync.sync_best_effort(env_file, template, logger=logging.getLogger("desktop.env"),
+                                      label="客户端 .env")
+        except Exception:  # noqa: BLE001
+            pass
+    return applied
+
+
 def configure_environment(base: Path) -> dict:
     file = base / "config.json"
     if file.is_file():
@@ -305,6 +354,9 @@ def configure_environment(base: Path) -> dict:
                        "ADMIN_JWT_SECRET": config["jwt_secret"], "PYTHONUTF8": "1",
                        "CONVERTER_API_KEY": config["converter_api_key"],
                        "CONVERTER_LOG": str(base / "logs/converter.log")})
+    # 先把壳算好的值钉住，再读用户的 .env：override=False 保证数据库/端口/口令
+    # 不会被一份老 `.env` 覆盖（那是"升级后连不上自己库"的经典死法）。
+    configure_env_file(base)
     configure_node(base)
     os.chdir(base)
     return config
@@ -598,6 +650,14 @@ class Bridge:
 
     def save_text(self, filename, text, mime="application/json"):
         return self._controller.save_text(filename, text, mime)
+
+    def save_account_export(self, token, filename):
+        from desktop.export_files import save_account_export
+        return save_account_export(self._controller, token, filename)
+
+    def reveal_export(self, path):
+        from desktop.export_files import reveal_export
+        return reveal_export(self._controller, path)
 
     def startup_diagnostic(self):
         return self._controller.startup_diagnostic()
@@ -1809,8 +1869,12 @@ class DesktopAPI:
             if not selected:
                 return {"ok": False, "cancelled": True}
             target = selected[0] if isinstance(selected, (list, tuple)) else selected
-            Path(target).write_bytes(text.encode("utf-8"))
-            return {"ok": True}
+            from desktop.export_files import atomic_stream_save, remember_export
+            import io
+            target = Path(target).resolve()
+            result = atomic_stream_save(target, io.BytesIO(text.encode("utf-8")))
+            remember_export(self, target)
+            return result
         except Exception:
             return {"ok": False, "error": "文件保存失败，请更换保存位置后重试"}
 

@@ -9,12 +9,13 @@
 """
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timedelta
 
-from admin.db import SessionLocal
-from admin.models import Schedule
+from admin.db import SchedulerSessionLocal
+from admin.models import Schedule, SystemSetting
 from admin.config import settings
 from admin import maintenance
 from sqlalchemy import func, or_
@@ -296,6 +297,8 @@ def run_refresh_balances(db, schedule=None) -> dict:
     for batch_ids in platform_shared.iter_account_batches(
             db, storage=storage, status="active",
             batch=max(workers * 4, 40)):
+        if _background_stopping():
+            break
         if time.monotonic() > deadline:
             counters["budget_hit"] = True
             break
@@ -411,6 +414,8 @@ def run_refresh_credits(db, schedule=None) -> dict:
     # 一旦为了省钱把 with_expiry 关掉，调度依据就悄悄归零了
     # （这个 bug 真实发生过）。
     for a in _active_accounts(db, schedule):
+        if _background_stopping():
+            break
         with maintenance.account_slot(a, db) as reason:
             if reason:
                 skipped[reason] += 1
@@ -548,6 +553,43 @@ def _jar_relogin_mark(uid: str, now: float) -> None:
     _jar_relogin_state[uid] = [now, count + 1, today]
 
 
+def _refresh_under_account_lock(db, account, session_factory):
+    """在**按 uid 的刷新锁**内重读凭证、建会话、强制刷新，返回 `(sess, changed)`。
+
+    为什么不能只把 `_refresh()` 包进锁里
+    ----------------------------------
+    上游对 refreshToken **反重放**：同一个 RT 被消费过之后再拿它去刷，
+    返回 `12153` 并且**整条 RT 链作废**，那个号从此恒 401，只能人工重登。
+    （`linguo2625469/workbuddy2api-panel` PR #217 实测；issue #296 里
+    「掉了一两天就踢下线」正是这个形态。）
+
+    所以锁内必须**重新读一次库里的凭证**再建会话：等锁期间别的路径
+    （对话请求 / 另一轮任务）可能已经刷过并落库，手里那份旧 `auth_json`
+    建出来的会话装的是**已作废的旧 RT**，锁再正确也照样撞。
+
+    为什么不用 `get_headers()`
+    -------------------------
+    它只在本地 `expiresAt` 临近时才刷。这些号的 `expiresAt` 写着 2027 年，
+    于是每天都报「成功 N/N、refreshed=0」，**一个 token 都没动过**。
+    官方客户端是按 24h 固定节奏刷的（见 10.8.1），并不看是否临近过期。
+    """
+    from admin import auth_locks
+
+    with auth_locks.account_lock(uid=getattr(account, "uid", "") or "",
+                                 account_id=getattr(account, "id", 0)):
+        try:
+            db.refresh(account)          # 锁内重读：拿到别的路径刚落库的新 token
+        except Exception:                                     # noqa: BLE001
+            pass
+        sess = session_factory(account.auth_json)
+        before = _access_token_of(sess)
+        sess.cm._refresh()
+        after = _access_token_of(sess)
+        account.auth_json = sess.updated_json()
+        db.commit()
+        return sess, bool(after and after != before)
+
+
 def run_jar_relogin(db, schedule=None) -> dict:
     """对「不可续期 / 会话已死」的号，用**库里已存的 jar** 走纯 HTTP 重登。
 
@@ -572,6 +614,8 @@ def run_jar_relogin(db, schedule=None) -> dict:
     ok = failed = skipped_nojar = backoff = 0
     details: list[str] = []
     for acc in rows:
+        if _background_stopping():
+            break
         uid = (acc.uid or "").lower()
         if not uid:
             continue
@@ -1012,7 +1056,10 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
 
     skipped = Counter()
     pending = []
-    for a in accounts:
+    for index, a in enumerate(accounts):
+        if _background_stopping():
+            pending.extend(row.id for row in accounts[index:])
+            break
         with maintenance.token_slot(a, db) as reason:
             if reason:
                 skipped[reason] += 1
@@ -1021,21 +1068,12 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                 continue
             sess = None
             try:
-                sess = AccountSession(a.auth_json)
-                before = _access_token_of(sess)
-                # **强制刷新**，而不是 `get_headers()`（后者只在本地 expiresAt 临近时才刷）。
-                #
-                # 这是本事故里最容易被忽略的一层：这些号的 expiresAt 写着 2027 年，
-                # 于是 `get_headers()` 一直认为「还早」，永远不刷新 ——
-                # 保活每天都报「成功 N/N、refreshed=0」，**实际上一个 token 都没动过**。
-                # 而上游的 offline session 会因为长期没有刷新活动而失效，
-                # 最终变成 `invalid_grant: Offline user session not found`。
-                #
-                # 官方客户端正是**按 24h 固定节奏刷新**（见 10.8.1），并不看是否临近过期。
-                # 我们的「每晚一次」只要真的去刷，节奏就与官方一致。
-                sess.cm._refresh()
-                after = _access_token_of(sess)
-                if after and after != before:
+                # **在按 uid 的刷新锁内重读凭证再刷**（见 `_refresh_under_account_lock`）。
+                # 只把 `_refresh()` 包进锁是不够的：会话是在锁外建的，
+                # 里面装的可能是别的路径刚消费掉的旧 RT —— 拿旧 RT 再刷
+                # 会撞上游反重放（12153），整条 RT 链作废。
+                sess, changed = _refresh_under_account_lock(db, a, AccountSession)
+                if changed:
                     refreshed += 1
                 # **真探测**：本地 expiresAt 不可信（登录态被吊销时它仍可能是
                 # 几千小时之后）。余额或账号信息接口才是登录态的权威判据。
@@ -1257,7 +1295,7 @@ def run_growth_tasks() -> dict:
     from admin.routers import growth as growth_router
 
     started = datetime.utcnow()
-    db = SessionLocal()
+    db = SchedulerSessionLocal()
     try:
         # 1) 先刷新任务定义，保证本轮基于最新的任务列表与进度
         try:
@@ -1367,7 +1405,7 @@ def run_refresh_growth_tasks() -> dict:
     from admin.routers import growth as growth_router
 
     try:
-        db = SessionLocal()
+        db = SchedulerSessionLocal()
         try:
             data = growth_router.growth_tasks(refresh=True, db=db)
         finally:
@@ -1716,7 +1754,8 @@ def _run_one(s: Schedule, db, now: datetime):
     sid = s.id
     task = s.task
     try:
-        claim = schedule_claim.try_claim(sid, source="scheduler")
+        claim = schedule_claim.try_claim(sid, source="scheduler",
+                                         session_factory=SchedulerSessionLocal)
     except Exception:  # noqa: BLE001 - 认领失败（多半是库不可用）就跳过本轮
         _logger.exception("定时任务认领失败，本轮跳过 id=%s task=%s", sid, task)
         return
@@ -1857,6 +1896,123 @@ _ROUND_SLEEP = 15.0
 #: 封口后跳过派发时的等待：比正常轮询短一些，恢复（若有）能更快接上。
 _CLOSED_SLEEP = 5.0
 
+#: 停止信号：进程内调度线程与独立调度进程共用。置位后循环在下一轮退出。
+_stop_event = threading.Event()
+
+#: 独立调度进程的心跳键。主进程据此让位，避免两个调度器互相抢任务。
+SCHEDULER_HEARTBEAT_KEY = "scheduler:heartbeat"
+#: 心跳多久算过期（秒）。一轮 15 秒，给三个周期的余量。
+HEARTBEAT_STALE_SECONDS = 45.0
+
+
+def request_stop() -> None:
+    """请求调度循环退出（幂等）。独立进程的信号处理器与测试都调它。"""
+    _stop_event.set()
+
+
+def stop_requested() -> bool:
+    return _stop_event.is_set()
+
+
+def _background_stopping() -> bool:
+    from admin.lifecycle import get_lifecycle
+    return stop_requested() or get_lifecycle().snapshot()["phase"] in (
+        "draining", "stopping", "stopped", "failed")
+
+
+def reset_stop() -> None:
+    """清掉停止信号（测试与"重开调度"用）。"""
+    _stop_event.clear()
+
+
+def _short_iso(now: float | None = None) -> str:
+    return datetime.fromtimestamp(now if now is not None else time.time()).strftime(
+        "%Y-%m-%d %H:%M:%S")
+
+
+def write_heartbeat(source: str = "service") -> None:
+    """写一次"独立调度进程还活着"的心跳。
+
+    主进程启动时会读它：发现外部调度在跑就让位，不再起进程内调度线程 ——
+    这样"拆分进程"是显式动作，不需要两边同时改；外部进程没起来时主进程
+    照旧自己跑，行为不会悄悄退化。
+    """
+    payload = json.dumps({"pid": os.getpid(), "source": source,
+                          "at": time.time()}, ensure_ascii=False)
+    try:
+        with SchedulerSessionLocal() as db:
+            row = db.get(SystemSetting, SCHEDULER_HEARTBEAT_KEY)
+            if row is None:
+                db.add(SystemSetting(key=SCHEDULER_HEARTBEAT_KEY, value=payload))
+            else:
+                row.value = payload
+            db.commit()
+    except Exception:  # noqa: BLE001 - 心跳失败只影响让位判断，不影响调度
+        _logger.debug("写调度心跳失败（忽略）", exc_info=True)
+
+
+def clear_heartbeat() -> None:
+    """进程正常退出时清掉心跳，主进程下次启动就能立刻自己接管。"""
+    try:
+        with SchedulerSessionLocal() as db:
+            db.query(SystemSetting).filter(
+                SystemSetting.key == SCHEDULER_HEARTBEAT_KEY).delete(
+                    synchronize_session=False)
+            db.commit()
+    except Exception:  # noqa: BLE001
+        _logger.debug("清理调度心跳失败（忽略）", exc_info=True)
+
+
+def external_scheduler_alive() -> dict | None:
+    """外部独立调度进程是否还活着：返回心跳内容，否则 None。"""
+    try:
+        with SchedulerSessionLocal() as db:
+            row = db.get(SystemSetting, SCHEDULER_HEARTBEAT_KEY)
+            raw = row.value if row is not None else ""
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        beat = float(data.get("at") or 0)
+        if time.time() - beat > HEARTBEAT_STALE_SECONDS:
+            return None
+        return data
+    except Exception:  # noqa: BLE001 - 读不到就按"没有外部调度"处理
+        return None
+
+
+def inproc_mode() -> bool | None:
+    """进程内调度开关：True 强制开、False 强制关、None 表示自动判断。
+
+    取值顺序：后台面板**显式覆盖** → 实时读 `WB_SCHEDULER_INPROC` → `auto`。
+
+    为什么不是直接读 settings：`admin/config.py` 在导入时就把 `.env` 快照成了
+    `settings.SCHEDULER_INPROC`，之后再改环境变量（容器注入、测试、父进程传的
+    环境）就看不到了。这里只在"面板确实有人改过"时用面板值，其余一律实时读
+    环境变量 —— 两条通道互不遮蔽。
+
+      * `auto`（默认）—— 有外部调度进程就让它跑，否则主进程自己跑；
+      * `0` —— 主进程永远不跑定时任务（对话专用进程）；
+      * `1` —— 主进程总是跑（外部进程同步存在时会重复，仅排障用）。
+    """
+    raw = ""
+    try:
+        from admin.runtime_settings import override_of
+
+        overridden, value = override_of("SCHEDULER_INPROC")
+        if overridden:
+            raw = str(value or "").strip().lower()
+    except Exception:  # noqa: BLE001 - 读不到面板就只看环境变量
+        raw = ""
+    if not raw:
+        raw = (os.getenv("WB_SCHEDULER_INPROC") or "auto").strip().lower()
+    if raw in ("0", "false", "off", "no", "never", "disabled"):
+        return False
+    if raw in ("1", "true", "on", "yes", "always"):
+        return True
+    return None
+
 
 def _scheduler_round(db) -> dict:
     """调度器的一轮：封口后跳过新派发；真派发时整轮持有 job 租约。
@@ -1900,28 +2056,42 @@ def _scheduler_round(db) -> dict:
         _logger.info("调度轮次遇封口，跳过 %d 个到期任务", len(due))
         return {"due": len(due), "dispatched": 0, "reason": "closed"}
     try:
+        dispatched = 0
         for s in due:
+            if stop_requested() or jobrunner.admission_closed():
+                break
             _run_one(s, db, now)
+            dispatched += 1
     finally:
         jobrunner.release_job_lease(lease)
-    return {"due": len(due), "dispatched": len(due), "reason": "ok"}
+    return {"due": len(due), "dispatched": dispatched,
+            "reason": "ok" if dispatched == len(due) else "closed"}
 
 
 def _loop():
-    while True:
+    global _scheduler_started
+    try:
+        _run_loop()
+    finally:
+        with _scheduler_lock:
+            _scheduler_started = False
+
+
+def _run_loop():
+    while not _stop_event.is_set():
         from admin import jobrunner
 
         if jobrunner.admission_closed():
             # 封口后跳过新派发：也不再为「只是看一眼有没有到期」去开数据库会话。
-            time.sleep(_CLOSED_SLEEP)
+            _stop_event.wait(_CLOSED_SLEEP)
             continue
         db = None
         try:
-            db = SessionLocal()
+            db = SchedulerSessionLocal()
             _scheduler_round(db)
         except Exception:
             # 数据库短暂不可用（如 MySQL 重启）时跳过本轮，下一轮再试。
-            # 原先的写法在 `SessionLocal()` 本身抛异常时会引用未赋值的 db，
+            # 原先的写法在 `SchedulerSessionLocal()` 本身抛异常时会引用未赋值的 db，
             # 让异常从 except 块里再次抛出并终止调度线程。
             # 必须留日志（审查 C-3）：原来 `pass` 一行不留，任务整轮中断无从排查。
             _logger.warning("调度轮次异常，下一轮重试", exc_info=True)
@@ -1931,7 +2101,7 @@ def _loop():
                     db.close()
                 except Exception:
                     pass
-        time.sleep(_ROUND_SLEEP)
+        _stop_event.wait(_ROUND_SLEEP)
 
 
 def seed_defaults(db):
@@ -2025,7 +2195,7 @@ def start_growth_plan(schedule, db):
         # 线程边界**显式接收**租约：谁启动线程谁交出所有权，线程自己在 finally
         # 里释放 —— 正常结束与异常都走同一条路径。
         try:
-            with SessionLocal() as worker_db:
+            with SchedulerSessionLocal() as worker_db:
                 worker_lease = _Lease(worker_db)
                 worker_lease.value = lease_value
 
@@ -2459,6 +2629,10 @@ _TASK_SCHEDULE_META = {
     # 周期必须是 30 分钟：窗口宽 50 分钟，间隔 30 分钟保证每小时两跳里
     # 至少有一跳落在某个账号的 [`到点`, 09:40] 区间内，不会漏签。
     "xingchi_rewards": ("星驰签到/转盘/宝箱", 30),
+    # 上游健康检查：5 分钟一轮的**真实探针**（/v1/models + 16 token 生成）。
+    # 2026-12-09 那次「网关活着但 /v1/responses 全是 502」说明光看账号字段
+    # 发现不了上游故障；这条任务负责尽早把它记进日志/熔断。
+    "xingchi_health": ("上游健康检查", 5),
 }
 
 #: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。
@@ -2677,20 +2851,15 @@ def ensure_ban_recheck_schedule(db):
         db.commit()
 
 
-def start_scheduler():
-    """在 FastAPI 启动时调用：播种默认任务并拉起守护线程。
+def bootstrap_schedules() -> None:
+    """播种 / 补种所有默认定时任务（幂等）。
 
-    幂等：重复调用只会有一个调度线程。uvicorn --reload 或多 worker 场景下
-    会多次触发 startup，没有这个守卫就会起多个线程、把定时任务重复执行。
+    主进程与独立调度进程共用这一份：拆进程之后两边都不能少这一步，否则
+    「每日签到」之类的默认任务在新库上会凭空消失。
     """
-    global _scheduler_started
-    with _scheduler_lock:
-        if _scheduler_started:
-            return
-        _scheduler_started = True
     db = None
     try:
-        db = SessionLocal()
+        db = SchedulerSessionLocal()
         seed_defaults(db)
         ensure_daily_checkin(db)
         ensure_growth_schedules(db)
@@ -2724,8 +2893,45 @@ def start_scheduler():
                 db.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def start_scheduler():
+    """在 FastAPI 启动时调用：播种默认任务并拉起守护线程。
+
+    幂等：重复调用只会有一个调度线程。uvicorn --reload 或多 worker 场景下
+    会多次触发 startup，没有这个守卫就会起多个线程、把定时任务重复执行。
+
+    拆分进程（`WB_SCHEDULER_INPROC`）：
+      * 默认 auto —— 发现独立调度进程在跑（心跳新鲜）就**不再**起进程内线程，
+        把定时任务整块让出去；没发现就照旧自己跑，行为不会悄悄退化；
+      * `0` —— 对话专用进程，永远不跑定时任务；
+      * `1` —— 强制进程内跑（排障用，与外部进程并存会重复执行，
+        但 schedule_claim 的 DB 租约仍能挡住同一个任务并发）。
+
+    返回是否真的启动了进程内调度线程。
+    """
+    global _scheduler_started
+    mode = inproc_mode()
+    if mode is False:
+        _logger.info("进程内调度已关闭（WB_SCHEDULER_INPROC=0）：定时任务请由 "
+                     "`python -m admin.scheduler_service` 单独运行")
+        return False
+    if mode is None:
+        holder = external_scheduler_alive()
+        if holder is not None:
+            _logger.info("检测到独立调度进程（pid %s，心跳 %s）：本进程只处理 HTTP/SSE，"
+                         "不再启动进程内调度",
+                         holder.get("pid"), _short_iso(holder.get("at")))
+            return False
+    with _scheduler_lock:
+        if _scheduler_started:
+            return False
+        _scheduler_started = True
+        reset_stop()
+    bootstrap_schedules()
     t = threading.Thread(target=_loop, daemon=True, name="wb-scheduler")
     t.start()
+    return True
 
 
 # 模块加载时装表。放在文件末尾 —— 此处所有 runner 函数都已定义。

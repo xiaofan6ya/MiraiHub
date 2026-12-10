@@ -28,12 +28,12 @@ function spec(overrides: Partial<PlatformAddSpec> = {}): PlatformAddSpec {
 }
 
 describe('添加方式的能力声明', () => {
-  it('WorkBuddy：手机号登录 + 手动 + 导入 + 扫描', () => {
+  it('WorkBuddy：手机号登录 + 官方页授权 + 手动 + 导入 + 扫描', () => {
     const methods = addMethodsFor(spec()).map((method) => method.key)
-    expect(methods).toEqual(['phone', 'manual', 'import', 'scan'])
+    expect(methods).toEqual(['phone', 'authorize', 'manual', 'import', 'scan'])
     expect(methodEnabled(spec(), 'scan')).toBe(true)
     expect(methodEnabled(spec(), 'phone')).toBe(true)
-    expect(methodEnabled(spec(), 'authorize')).toBe(false)
+    expect(methodEnabled(spec(), 'authorize')).toBe(true)
   })
 
   it('Loomy 有手机号登录；Marvis 有浏览器授权（按落库平台查表）', () => {

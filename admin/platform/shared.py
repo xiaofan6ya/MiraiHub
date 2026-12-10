@@ -278,7 +278,7 @@ def iter_account_batches(db: Session, *, storage: str, realm: str = "",
 
 
 def run_account_batch(account_ids, worker, *, concurrency: int | None = None,
-                      label: str = "") -> list[dict]:
+                      label: str = "", session_factory=None, should_stop=None) -> list[dict]:
     """在**线程池**里并发处理一批账号；每个任务用**自己的 Session**。
 
     `worker(session, account)` 负责单个账号的全部动作（含提交），返回一个
@@ -288,23 +288,29 @@ def run_account_batch(account_ids, worker, *, concurrency: int | None = None,
     异常一律收敛成 `{"ok": False, "error": ...}`，绝不让一个坏号打断整批 ——
     「批量任务跑到一半整个挂掉」是这类后台作业最常见的事故。
 
-    线程数固定为 `concurrency`（默认见 `batch_concurrency()`）：
+    线程数最多 3 个（为调度主会话和回填保留连接），默认见 `batch_concurrency()`：
     任务本身是 I/O 等待，线程是廉价且最直接的并发手段，不需要 async 改造；
     SQLAlchemy 的同步 Session 也**不能跨线程共享**，每任务一个才是对的。
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
-    from admin.db import SessionLocal
+    from admin.db import SchedulerSessionLocal
+    from admin import jobrunner, scheduler
     from admin.models import Account
 
     ids = [int(x) for x in (account_ids or []) if x]
     if not ids:
         return []
-    workers = max(1, int(concurrency or batch_concurrency()))
+    workers = min(3, max(1, int(concurrency or batch_concurrency())))
+    factory = session_factory or SchedulerSessionLocal
+    should_stop = should_stop or (lambda: scheduler.stop_requested() or jobrunner.admission_closed())
 
     def one(account_id: int) -> dict:
-        session = SessionLocal()
+        if should_stop():
+            return {"account_id": account_id, "ok": True, "skipped": "stopping"}
+        session = None
         try:
+            session = factory()
             account = session.get(Account, account_id)
             if account is None:
                 return {"account_id": account_id, "ok": False,
@@ -323,14 +329,32 @@ def run_account_batch(account_ids, worker, *, concurrency: int | None = None,
                 session.rollback()      # 未提交的改动一律丢弃，避免脏写
             except Exception:  # noqa: BLE001
                 pass
-            session.close()
+            if session is not None:
+                session.close()
 
     # 线程数不得超过任务数：100 个号配 8 线程没问题，2 个号别开 8 个空转
     workers = min(workers, len(ids))
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix=(label or "batch")) as pool:
-        # `map` 保持输入顺序，结果天然稳定（前端按账号 id 排就好读）
-        return list(pool.map(one, ids))
+        # Keep only `workers` submitted jobs. executor.map enqueues the entire
+        # account pool and shutdown then waits for all of it, even after drain.
+        results = [None] * len(ids)
+        cursor = 0
+        pending = {}
+        while pending or cursor < len(ids):
+            stopping = should_stop()
+            while not stopping and cursor < len(ids) and len(pending) < workers:
+                pending[pool.submit(one, ids[cursor])] = cursor
+                cursor += 1
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                results[index] = future.result()
+        for index in range(cursor, len(ids)):
+            results[index] = {"account_id": ids[index], "ok": True, "skipped": "stopping"}
+        return results
 
 
 # ---------------------------------------------------------------------------

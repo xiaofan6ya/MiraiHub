@@ -981,6 +981,14 @@ def _init_after_database_ready() -> dict:
             done.append("xingchi_balance_maintenance_queued")
     except Exception:  # noqa: BLE001 - optional maintenance must not block readiness
         logger.exception("安排星驰余额维护失败（不影响启动）")
+    try:
+        # 星驰上游健康看门狗：分层探针（dns/tls/models/generate）+ 熔断。
+        # 它只读不写业务数据，失败也不该影响就绪，所以单独 try。
+        from admin.platform.xingchi.services import healthcheck as xhealth
+        if xhealth.start():
+            done.append("xingchi_health_watchdog")
+    except Exception:  # noqa: BLE001 - optional probe must not block readiness
+        logger.exception("启动星驰上游健康看门狗失败（不影响启动）")
     return {"steps": done}
 
 
@@ -1027,8 +1035,39 @@ def _shutdown_drain_timeout() -> float:
 
     正常路径的「等多久」由用户和进程所有者（控制通道 / 运行器）决定，这里只是
     「有人直接给进程发信号」时的有序收尾；超时只记日志，不谎报已排空。
+
+    取值顺序：后台面板（`SHUTDOWN_DRAIN_TIMEOUT`）→ `.env` 的
+    `ADMIN_SHUTDOWN_DRAIN_TIMEOUT` → 默认 15 秒。原来写死 60 秒，卡住时
+    「关闭」就是「等半天」；真正需要等长活的部署在面板里调大即可。
     """
-    return _env_float("ADMIN_SHUTDOWN_DRAIN_TIMEOUT", 60.0)
+    try:
+        from admin.runtime_settings import tuning
+
+        value = float(tuning("SHUTDOWN_DRAIN_TIMEOUT", 15.0))
+        return max(0.0, value)
+    except Exception:  # noqa: BLE001 - 读不到就回退环境变量
+        return _env_float("ADMIN_SHUTDOWN_DRAIN_TIMEOUT", 15.0)
+
+
+def _describe_leases(lifecycle) -> str:
+    """把未释放的租约摊开写进日志（种类 + 短 id + 各自几个）。
+
+    没有这一行，超时日志只有「还有 1 个后台任务在跑」，谁都没法据此定位；
+    有了它，配合 `admin.scheduler` / `jobrunner` 的 key 就能找到具体模块。
+    """
+    try:
+        leases = lifecycle.active_leases()
+    except Exception:  # noqa: BLE001 - 诊断信息取不到不能影响收尾
+        return "（租约明细不可用）"
+    if not leases:
+        return "（已无未释放租约）"
+    counts: dict[str, int] = {}
+    for item in leases:
+        counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+    detail = "、".join("%s×%d" % (kind, count) for kind, count in sorted(counts.items()))
+    ids = "、".join("%s:%s" % (item["kind"], item["id"]) for item in leases[:8])
+    more = "" if len(leases) <= 8 else " 等 %d 个" % len(leases)
+    return "%s（%s%s）" % (detail, ids, more)
 
 
 @app.on_event("shutdown")
@@ -1064,6 +1103,10 @@ async def graceful_shutdown():
         except Exception:  # noqa: BLE001 - 封口失败也要继续按顺序收尾
             logger.exception("关闭时封口失败（继续收尾）")
     order.append("sealed")
+    from admin import scheduler
+    scheduler.request_stop()
+    from admin import rollup
+    rollup.stop_backfill_thread()
     try:
         from admin.platform.xingchi.services import rewards as xrewards
         # Seal before cancelling delayed catchup. Running work keeps its job
@@ -1076,14 +1119,20 @@ async def graceful_shutdown():
         await asyncio.to_thread(xbalance.stop, 1.0)
     except Exception:  # noqa: BLE001 - the admitted job remains visible to drain
         logger.exception("关闭星驰余额维护失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import healthcheck as xhealth
+        await asyncio.to_thread(xhealth.stop, 1.0)
+    except Exception:  # noqa: BLE001 - 探针线程是 daemon，不 join 也能退出
+        logger.exception("关闭星驰上游健康看门狗失败（继续排空）")
 
     timeout = _shutdown_drain_timeout()
     timed_out = False
     pending = lifecycle.snapshot()
     if pending["active_requests"] or pending["active_jobs"]:
         logger.info(
-            "关闭：仍有 %d 个请求、%d 个后台任务在跑，等它们结束（上限 %.0fs）",
-            pending["active_requests"], pending["active_jobs"], timeout)
+            "关闭：仍有 %d 个请求、%d 个后台任务在跑，等它们结束（上限 %.0fs）：%s",
+            pending["active_requests"], pending["active_jobs"], timeout,
+            _describe_leases(lifecycle))
     try:
         if timeout > 0:
             await asyncio.wait_for(lifecycle.wait_empty(), timeout)
@@ -1091,8 +1140,9 @@ async def graceful_shutdown():
             await lifecycle.wait_empty()
     except (asyncio.TimeoutError, TimeoutError):
         timed_out = True
-        logger.warning("关闭时等待在途工作超时（%.0fs），继续收尾：%s",
-                       timeout, lifecycle.snapshot())
+        # 超时必须说清"是谁没还租约"：只说"超时"等于什么都没说，下一次还是查不出来。
+        logger.warning("关闭时等待在途工作超时（%.0fs），继续收尾：%s；未释放的租约：%s",
+                       timeout, lifecycle.snapshot(), _describe_leases(lifecycle))
     order.append("drained")
 
     lifecycle.mark_stopping()
@@ -1390,6 +1440,10 @@ app.include_router(join_gate_api.router)
 
 @app.on_event("startup")
 def _startup():
+    from admin import request_payload
+    settings.LOG_REQUEST_PAYLOAD = False
+    request_payload.configure(None)
+    request_payload.clear()
     # 生命周期换代：**每次 lifespan 启动都重建 instance_id**，避免同一个进程里
     # 重建 app（测试、uvicorn 复用进程、--reload）继承上一次的 draining/stopping。
     # 这是**本 handler 的第一步**（不是整个 lifespan 的第一步）：真正最早执行的

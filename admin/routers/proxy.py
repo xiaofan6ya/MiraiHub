@@ -1837,7 +1837,16 @@ def _error_reset_at(headers, body: str) -> datetime | None:
                                      daily=_json_code(body) in _MODEL_RATE_CODES)
 
 
-_ACCOUNT_AUTH_LOCKS = tuple(threading.Lock() for _ in range(64))
+# 按账号分片的刷新互斥，全仓共用 `admin.auth_locks` 里那一份。
+#
+# 原来这里是 proxy 私有的 64 把锁，而保活走的是 `maintenance._batch_lock` ——
+# 两套锁**不互斥**：同一个号可以同时被「一个对话请求」和「22:00 的保活」
+# 各拿旧 refreshToken 去刷。上游对 RT 反重放，后到的那次撞 12153，
+# 整条 RT 链作废，号恒 401（linguo2625469 fork PR #217 实测结论）。
+# 统一成一把按 uid 分片的锁之后，这类自伤式掉号就没有了。
+from admin import auth_locks as _auth_locks  # noqa: E402
+
+_ACCOUNT_AUTH_LOCKS = _auth_locks._LOCKS
 
 # A model-route 401 is only an account failure after the authenticated balance
 # and profile routes reject the same credential.  Cache the short probe result
@@ -1973,7 +1982,9 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
             return sess
         # CredentialManager's lock belongs to one instance. Concurrent requests
         # create separate instances, so serialize refreshes for this identity.
-        lock = _ACCOUNT_AUTH_LOCKS[hash(acc.uid or acc.id) % len(_ACCOUNT_AUTH_LOCKS)]
+        # 锁的键**必须用 uid**：`maintenance`/`relogin` 那边拿到的是 uid，
+        # 这里如果按自增 id 分片，同一个号会被分到两把锁，等于没锁。
+        lock = _ACCOUNT_AUTH_LOCKS[_auth_locks._key(acc.uid or "", acc.id)]
         with lock:
             # A separate transaction sees credentials saved by a request which
             # finished refreshing while this request waited for the lock.

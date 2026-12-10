@@ -43,7 +43,14 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
+
+try:  # Android still pins Pydantic 1.x; the dashboard server uses 2.x.
+    from pydantic import model_validator
+    _PYDANTIC_V2 = True
+except ImportError:  # pragma: no cover - exercised by the Android runtime check
+    from pydantic import root_validator
+    _PYDANTIC_V2 = False
 
 from admin import jobrunner
 from admin.db import SessionLocal
@@ -56,12 +63,15 @@ from admin.platform.xingchi.services import open_site as xopen
 from admin.platform.xingchi.services import register_jobs
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.platform.xingchi.routers.inflight import router as inflight_router
+from admin.platform.xingchi.routers.health import router as health_router
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.platform.xingchi.routers")
 
 router = APIRouter(prefix="/api/xingchi", tags=["xingchi"])
 router.include_router(inflight_router)
+# 上游健康检查：/api/xingchi/health、/health/probe、/health/history
+router.include_router(health_router)
 
 #: 同一时刻只允许一个批量建号任务（共享一个浏览器实例）
 _REGISTER_LOCK = threading.Lock()
@@ -106,14 +116,26 @@ class ConcurrencyBody(BaseModel):
         description="仅同时明确提交 account_inflight 和 true 时清除全部单号覆盖",
     )
 
-    @model_validator(mode="after")
-    def validate_change(self):
-        changes = self.model_fields_set & {"base_inflight", "account_inflight"}
+    @staticmethod
+    def _validate_payload(values):
+        if not isinstance(values, dict):
+            return values
+        changes = set(values) & {"base_inflight", "account_inflight"}
         if not changes:
             raise ValueError("至少提供 base_inflight 或 account_inflight")
-        if any(getattr(self, name) is None for name in changes):
+        if any(values[name] is None for name in changes):
             raise ValueError("明确提供的并发配置不能为 null")
-        return self
+        return values
+
+    if _PYDANTIC_V2:
+        @model_validator(mode="before")
+        @classmethod
+        def validate_change(cls, values):
+            return cls._validate_payload(values)
+    else:
+        @root_validator(pre=True)
+        def validate_change(cls, values):
+            return cls._validate_payload(values)
 
 
 class AccountConcurrencyBody(BaseModel):
@@ -185,8 +207,11 @@ def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
     settings = xaccounts.set_configured_concurrency(
         base_inflight=body.base_inflight, account_inflight=body.account_inflight)
     cleared = 0
-    apply_to_all = ("account_inflight" in body.model_fields_set
-                    and "apply_to_all" in body.model_fields_set and body.apply_to_all)
+    fields_set = getattr(body, "model_fields_set", None)
+    if fields_set is None:  # Pydantic 1.x (Android)
+        fields_set = body.__fields_set__
+    apply_to_all = ("account_inflight" in fields_set
+                    and "apply_to_all" in fields_set and body.apply_to_all)
     if apply_to_all:
         db = SessionLocal()
         try:

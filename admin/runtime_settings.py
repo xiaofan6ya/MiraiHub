@@ -7,7 +7,8 @@
 全部即时生效：中间件与文档开关都在请求路径上实时读取（2026-10-24 起），
 保存当下即套用，无需重启。
 
-环境变量永远是默认值来源；面板保存的是覆盖值，清掉覆盖即回落 .env。
+环境变量是默认值来源；面板保存覆盖值，清掉覆盖即回落 .env。
+请求正文采集例外：仅本次运行生效，每次启动关闭，不持久化。
 """
 from __future__ import annotations
 
@@ -47,6 +48,7 @@ G_AUTH = "登录与安全"
 G_ANTH = "Anthropic /v1/messages"
 G_KEEP = "保活与封号复核"
 G_LOG = "记录与上游标识"
+G_LIFE = "定时任务与关停"
 
 CATALOG: list[Field] = [
     # ---- 网关与超时 ----
@@ -115,11 +117,35 @@ CATALOG: list[Field] = [
     Field("BAN_RECHECK_MIN_INTERVAL", "复核最小间隔（秒）", G_KEEP, "int", "退避基数", 300, None, 60),
     Field("BAN_RECHECK_MAX_INTERVAL", "复核退避封顶（秒）", G_KEEP, "int", "", 1800, None, 60),
     # ---- 记录与上游 ----
-    Field("LOG_REQUEST_PAYLOAD", "记录请求载荷", G_LOG, "bool", "排障用；含敏感内容，平时建议关"),
+    Field("LOG_REQUEST_PAYLOAD", "记录请求载荷", G_LOG, "bool", "仅本次运行生效，重启自动关闭"),
     Field("PAYLOAD_MAX_MB", "载荷截断上限（MB）", G_LOG, "int", "", 1, None),
     Field("COST_PER_TOKEN", "无回传时的积分系数", G_LOG, "float", "每千 token 积分", 0, None, 0.001),
     Field("UPSTREAM_CLIENT_NAME", "上游 client 列产品名", G_LOG, "str", "通过 X-IDE-Name 识别客户端"),
     Field("UPSTREAM_CLIENT_HEADER", "自定义客户端 IP 头", G_LOG, "str", "留空不发送（官方客户端不带 IP 头；填写会暴露代理特征，仅排障用）"),
+    # ---- 定时任务与关停 ----
+    #
+    # 这五项原来只能改 .env；打包后没有 .env 的部署（EXE/APK）根本调不了。
+    # 全部标 restart=True：它们决定"进程怎么起、怎么退"，改动只在新一代进程里
+    # 生效 —— 前端会显示「需重启」，不会让人误以为保存了就已经变了。
+    Field("SCHEDULER_INPROC", "定时任务进程内开关", G_LIFE, "str",
+          "auto = 有独立调度进程就让位，没有就自己跑；0 = 对话专用（永远不跑定时任务）；"
+          "1 = 强制进程内跑。独立调度：python -m admin.scheduler_service",
+          restart=True),
+    Field("SHUTDOWN_DRAIN_TIMEOUT", "关停等在途归零上限（秒）", G_LIFE, "float",
+          "关闭时等请求/后台任务收尾的上限，0 = 不限时。卡住的多半是没还租约的线程，"
+          "等太久只会让「关闭」变「等半天」；超时会打印未释放的租约明细",
+          0, 600, 1, restart=True),
+    Field("SHUTDOWN_GRACE", "关停等连接关闭上限（秒）", G_LIFE, "int",
+          "uvicorn 等旧连接自己断开的上限，0 = 不等。占着 keep-alive 不撒手的客户端"
+          "会让进程停在「pid 还在、端口不听」的中间态",
+          0, 300, 1, restart=True),
+    Field("STOP_WATCHDOG", "停止排空兜底（秒）", G_LIFE, "float",
+          "受理停止后这么久还不归零就强制收尾，0 = 永远等。没有它，一条卡死的长连接"
+          "能让人只能在控制台干等",
+          0, 3600, 1, restart=True),
+    Field("DRAIN_PROGRESS", "排空进度日志间隔（秒）", G_LIFE, "float",
+          "排空期间每隔多久打一行「还剩几个请求」；0 = 不打印",
+          0, 300, 1),
 ]
 
 BY_ATTR = {f.attr: f for f in CATALOG}
@@ -150,12 +176,48 @@ def _coerce(field: Field, raw: str):
     return value
 
 
+def tuning(attr: str, default=None):
+    """读一项「可运行时调整」的参数：面板覆盖 → .env → 代码默认值。
+
+    这几项（关停节奏、调度开关）原来散在各处的 `os.getenv`，改一次要重启 +
+    手改 `.env`；打包成 EXE/APK 的部署更是连 `.env` 都没有。统一走这里之后，
+    后台「设置 → 运行配置」保存的值能被真正的执行方读到。
+
+    **不缓存**：`apply_overrides()` 保存后立即 setattr，下一次读就是新值。
+    读不到（模块没装 / 单例被替换）时安静回退 `default` —— 调参读不到不能
+    反过来把停服流程搞崩。
+    """
+    try:
+        value = getattr(settings, attr, None)
+    except Exception:  # noqa: BLE001
+        return default
+    return default if value is None else value
+
+
+def override_of(attr: str):
+    """面板是否**显式覆盖**了这一项：返回 (是否覆盖, 当前值)。
+
+    有些参数（比如 `SHUTDOWN_GRACE`）在进程构造阶段就被写进别的对象里了，
+    之后只能靠"面板到底有没有人改过"来决定要不要把它重新塞进去 ——
+    没改过就不该盖掉命令行传进来的值。
+    """
+    if attr not in BY_ATTR:
+        return False, None
+    try:
+        value = getattr(settings, attr, None)
+    except Exception:  # noqa: BLE001
+        return False, None
+    return value != _ENV_DEFAULTS.get(attr), value
+
+
 def apply_overrides(db: Session) -> int:
     """把 DB 里的覆盖值套到 settings 单例上；坏值跳过并记日志。返回套用数。"""
     rows = db.query(SystemSetting).filter(SystemSetting.key.like(PREFIX + "%")).all()
     applied = 0
     for row in rows:
         attr = row.key[len(PREFIX):]
+        if attr == "LOG_REQUEST_PAYLOAD":
+            continue  # Never restore a previous process's diagnostic capture.
         field = BY_ATTR.get(attr)
         if field is None:
             continue
@@ -192,12 +254,22 @@ def save(db: Session, updates: dict) -> dict:
             if db.query(SystemSetting).filter(SystemSetting.key == key).first():
                 db.query(SystemSetting).filter(SystemSetting.key == key).delete()
             setattr(settings, attr, _ENV_DEFAULTS[attr])
+            if attr == "LOG_REQUEST_PAYLOAD":
+                from admin.request_payload import configure
+                configure(None)
             reverted.append(attr)
             continue
         try:
             value = _coerce(field, str(raw))
         except (ValueError, TypeError) as exc:
             errors[attr] = str(exc)
+            continue
+        if attr == "LOG_REQUEST_PAYLOAD":
+            db.query(SystemSetting).filter(SystemSetting.key == key).delete()
+            setattr(settings, attr, value)
+            from admin.request_payload import configure
+            configure(None)
+            changed.append(attr)
             continue
         row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
         if row is None:

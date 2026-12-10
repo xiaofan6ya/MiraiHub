@@ -61,7 +61,32 @@ _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_REVISION = 0
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
-_STICKY_TTL_S = 1800.0
+#: 同一会话在多长时间内继续落在同一个号上。
+#:
+#: 为什么从 30 分钟提到 2 小时（2026-12-09）：站点有**前缀缓存**，命中率取决于
+#: 「同一个 key + 同样的前缀」。粘性一过期就换号，缓存立刻归零（实测命中率
+#: 51% → 3%）。用户这边的会话经常停一小时以上再回来，30 分钟等于每次都冷启动。
+#:
+#: 换号不会因为这条变慢：号被冷却/余额耗尽时 `usable()` 会把它踢出候选，
+#: 粘性只是「还有得选时优先选原来那个」。
+_STICKY_TTL_S = 7200.0
+_STICKY_TTL_ENV = "XINGCHI_STICKY_TTL"
+
+
+def sticky_ttl() -> float:
+    """生效的粘性窗口（秒）。环境变量可覆盖，坏值退回默认。"""
+    import os as _os
+
+    raw = (_os.environ.get(_STICKY_TTL_ENV) or "").strip()
+    if not raw:
+        return _STICKY_TTL_S
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _STICKY_TTL_S
+    return value if 60.0 <= value <= 86400.0 else _STICKY_TTL_S
+
+
 _STICKY_MAX = 10000
 _STICKY_LOCK = threading.RLock()
 _STICKY_ACTIVE: dict[tuple[str, int], int] = {}
@@ -404,7 +429,7 @@ def sticky_set(key: str, account_id: int) -> None:
             # 先清过期项；仍满就丢最旧的一项，保证有界。
             now = time.monotonic()
             expired = [k for k, (_a, ts) in _STICKY.items()
-                       if now - ts > _STICKY_TTL_S]
+                       if now - ts > sticky_ttl()]
             for k in expired:
                 _STICKY.pop(k, None)
             if len(_STICKY) >= _STICKY_MAX:
@@ -1047,7 +1072,7 @@ def _sticky_token(key: str) -> tuple[int, float] | None:
         if hit is None:
             return None
         acc_id, ts = hit
-        if (time.monotonic() - ts > _STICKY_TTL_S
+        if (time.monotonic() - ts > sticky_ttl()
                 and not _STICKY_ACTIVE.get((key, acc_id), 0)):
             _STICKY.pop(key, None)
             return None

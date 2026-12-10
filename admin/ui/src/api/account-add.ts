@@ -12,7 +12,7 @@
 import { http, type Query } from './http'
 import { fmtTime } from '@/utils/format'
 import { t as defaultTranslate, type Translate } from '@/i18n'
-import { parseXingchiImportText } from './xingchi-import'
+import { entriesOf, parseXingchiImportText } from './xingchi-import'
 
 /* ------------------------------------------------------------------ *
  * 类型
@@ -804,20 +804,21 @@ export function parseImportText(text: string, translate?: Translate): ImportPars
   const raw = String(text || '').trim()
   if (!raw) return { rows: [], items: [], text: '', valid: 0, invalid: 0 }
 
-  const records: unknown[] = []
+  const records: Array<{ value: unknown; raw: string }> = []
   const errors: string[] = []
   try {
     const parsed = JSON.parse(raw) as unknown
-    if (Array.isArray(parsed)) records.push(...parsed)
-    else records.push(parsed)
+    if (Array.isArray(parsed)) {
+      for (const value of entriesOf(raw)) records.push({ value: JSON.parse(value), raw: value })
+    } else records.push({ value: parsed, raw })
   } catch {
     for (const line of raw.split(/\r?\n/)) {
       const item = line.trim().replace(/,$/, '')
       if (!item) continue
       try {
-        records.push(JSON.parse(item))
+        records.push({ value: JSON.parse(item), raw: item })
       } catch {
-        errors.push(item.slice(0, 60))
+        errors.push('invalid_json')
       }
     }
   }
@@ -825,9 +826,10 @@ export function parseImportText(text: string, translate?: Translate): ImportPars
   const rows: ImportPreviewRow[] = []
   const items: Array<{ name: string; auth_json: string }> = []
   let index = 0
-  for (const record of records) {
+  for (const entry of records) {
+    const record = entry.value
     index += 1
-    if (!record || typeof record !== 'object') {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
       rows.push({
         index,
         name: '',
@@ -841,11 +843,11 @@ export function parseImportText(text: string, translate?: Translate): ImportPars
     }
     const object = record as Record<string, unknown>
     const explicit = typeof object.auth_json === 'string' ? object.auth_json : ''
-    const authJson = explicit || JSON.stringify(object)
+    const authJson = explicit || entry.raw
     const credential = explicit ? safeParse(explicit) : object
     const name = pickString(object, ['name', 'nickname', 'display_name'])
     const uid = pickString(credential || {}, ['uid', 'account_id', 'id']) || pickString(object, ['uid'])
-    const valid = Boolean(authJson) && Boolean(credential && typeof credential === 'object')
+    const valid = Boolean(authJson) && Boolean(credential && typeof credential === 'object' && !Array.isArray(credential))
     rows.push({
       index,
       name,
@@ -914,7 +916,7 @@ export function parseImportSources(
   return { rows, items: [], text: '', valid, invalid: rows.length - valid }
 }
 
-/** 预览中的选择就是星驰 text 的完整范围；其它平台保留既有 API 分支。 */
+/** 所有平台只提交预览中勾选的记录；保留原始凭证中的大整数。 */
 export function buildImportSubmission(
   spec: PlatformAddSpec | null | undefined,
   previewRows: ImportPreviewRow[],
@@ -923,7 +925,8 @@ export function buildImportSubmission(
   fromFiles: boolean,
   verify: boolean,
 ): ImportAsyncInput | null {
-  const rows = previewRows.filter((row) => row.valid && selected.includes(row.index))
+  const selectedSet = new Set(selected)
+  const rows = previewRows.filter((row) => row.valid && selectedSet.has(row.index))
   if (!rows.length) return null
   const storage = importStorageOf(spec)
   const mode = importModeOf(spec)
@@ -931,9 +934,7 @@ export function buildImportSubmission(
     storage,
     items: mode === 'items' ? rows.map((row) => ({ name: row.name, auth_json: row.authJson })) : [],
     // 包成一个 JSON 数组，保留每条原文及大整数，兼容多行格式化对象。
-    text: mode !== 'text' ? '' : storage === 'xingchi'
-      ? '[' + rows.map((row) => row.authJson).join(',\n') + ']'
-      : fromFiles ? rows.map((row) => row.authJson || '').filter(Boolean).join('\n') : originalText,
+    text: mode !== 'text' ? '' : '[' + rows.map((row) => row.authJson).join(',\n') + ']',
     verify,
   }
 }

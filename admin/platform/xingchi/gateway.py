@@ -109,6 +109,112 @@ def _err(status: int, code: str, message: str, *, typ: str = "api_error",
     )
 
 
+def _upstream_guard(scope: str = "generate"):
+    """上游熔断期的快速失败判据（熔断状态由 `services/healthcheck` 维护）。
+
+    2026-12-09 的现场：`/v1/models` 通、`/v1/responses` 全 502，一条请求
+    要挂 3 分钟才落 `upstream_error`。熔断期内直接 503 + `Retry-After`，
+    客户端可以立刻换平台/退避，而不是陪着等。
+    """
+    try:
+        from admin.platform.xingchi.services import healthcheck
+        return healthcheck.guard(scope)
+    except Exception:  # noqa: BLE001 - 判据本身不能成为新的故障点
+        return None
+
+
+def _upstream_down(guard: dict, *, path: str = "") -> JSONResponse:
+    reason = str(guard.get("reason") or "health_check_failed")
+    retry = int(guard.get("retry_after") or 30)
+    resp = _err(
+        503, "upstream_unavailable",
+        "星驰上游当前不可用（%s）%s，约 %ds 后重试；"
+        "可用 GET /api/xingchi/health 查看分层探测结果"
+        % (reason, ("，路径 " + path) if path else "", retry))
+    resp.headers["Retry-After"] = str(retry)
+    return resp
+
+
+def _rate_limited(guard: dict, *, path: str = "") -> JSONResponse:
+    """站点级限流的快速失败：429 + Retry-After，不打上游、不烧号。
+
+    与 `_upstream_down`（503，探针判定上游坏了）分开：限流时上游是好的，
+    只是「现在别来」，所以状态码和语义都得是 429。
+    """
+    retry = int(guard.get("retry_after") or 15)
+    resp = _err(429, "rate_limit_exceeded",
+                "星驰站点正在限流（出口 IP 级，第 %s 级）%s，约 %ds 后重试"
+                % (guard.get("level") or 1, ("，路径 " + path) if path else "", retry),
+                typ="rate_limit_error")
+    resp.headers["Retry-After"] = str(retry)
+    return resp
+
+
+def _site_gate_guard() -> dict | None:
+    try:
+        from admin.platform.xingchi.services import site_gate
+        return site_gate.guard()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+#: 退避剩余在这个秒数以内时，改成**服务端等一会儿**再发，而不是直接回 429。
+#:
+#: 为什么（2026-12-09）：客户端把 429 当「可重试」，但它自己的重试次数有限
+#: （Codex 约 3~4 次）。我们一退避就是 15/30/60 秒，客户端几次重试全撞在窗口里，
+#: 最后报 `exceeded retry limit, last status: 429` —— 明明只是一次站点抖动，
+#: 用户看到的是彻底失败。短窗口挡在网关里等，等价于「同一条请求多等几秒」，
+#: 客户端只会觉得这条慢一点，不会失败。
+RATE_WAIT_MAX_ENV = "XINGCHI_RATE_WAIT_MAX"
+#: 默认 60 秒：覆盖 15/30/60 三档退避。站点限流时「多等一会儿」远好过把
+#: 客户端逼成 `exceeded retry limit`；只有 120 秒的封顶档才直接回 429。
+RATE_WAIT_MAX = 60.0
+
+
+def _rate_wait_max() -> float:
+    raw = (os.environ.get(RATE_WAIT_MAX_ENV) or "").strip()
+    if not raw:
+        return RATE_WAIT_MAX
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return RATE_WAIT_MAX
+    return value if 0.0 <= value <= 120.0 else RATE_WAIT_MAX
+
+
+async def _wait_or_rate_limited(path: str = ""):
+    """退避窗口很短就等一下再放行；太长才回 429。"""
+    guard = _site_gate_guard()
+    if guard is None:
+        return None
+    remaining = float(guard.get("retry_after") or 0)
+    limit = _rate_wait_max()
+    if 0 < remaining <= limit:
+        logger.info("星驰退避中（剩 %.0fs），本轮改为服务端等待后重试", remaining)
+        await asyncio.sleep(min(remaining, limit))
+        guard = _site_gate_guard()
+        if guard is None:
+            return None
+    return _rate_limited(guard, path=path)
+
+
+def _note_rate_limit(source: str) -> None:
+    try:
+        from admin.platform.xingchi.services import site_gate
+        site_gate.note_rate_limit(source)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _note_upstream_error(source: str) -> None:
+    """站点过载上抛的终态。单条不触发全局退避，120 秒内够数才退。"""
+    try:
+        from admin.platform.xingchi.services import site_gate
+        site_gate.note_upstream_error(source)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _http_upstream_error(body: str) -> dict:
     """Project bounded HTTP JSON onto public scalar error fields only."""
     error = {"message": "upstream error", "type": "api_error", "code": "upstream_error"}
@@ -804,6 +910,14 @@ def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
         logger.warning("星驰上游终态异常 status=%s code=%s message=%s",
                        status, detail.get("code", ""),
                        str(detail.get("message", ""))[:300])
+        if str(detail.get("code") or "") in ("rate_limit_exceeded", "rate_limited"):
+            # 流式跑到一半被限流同样是「出口被限」的信号，一样要退避
+            _note_rate_limit("terminal_rate_limit")
+        elif str(detail.get("code") or "") in ("upstream_error", "upstream_transport_error"):
+            # 「Upstream service temporarily unavailable」是站点自己在过载时回的终态。
+            # 单条不改全局策略，但连出几条就说明站点跪了 —— 让后面的请求先退避，
+            # 别一路撞上去（客户端看到的会是 429 + Retry-After，比随机失败好懂）。
+            _note_upstream_error("terminal_upstream_error")
     elif status == "incomplete":
         details = response.get("incomplete_details") or {}
         state["incomplete_reason"] = details.get("reason") if isinstance(details, dict) else None
@@ -1624,7 +1738,28 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
     })
 
 
-async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None, observation=None, response_state=None, close_source=None, chat_include_usage=False):
+def _mark_first_byte(state: dict) -> None:
+    """记下「第一个字节写给客户端」的时刻。
+
+    原来 `ttfb_ms` 从来没被赋值，`_bill` 里 `ttfb = ttfb_ms or latency` 就把它
+    兜成了总耗时 —— 于是控制台上「首字」永远等于「耗时」。流式请求的首字是
+    真实存在的（客户端确实先收到数据），必须单独量。
+    """
+    if state.get("first_byte_at") is None:
+        state["first_byte_at"] = time.perf_counter()
+
+
+def _first_byte_ms(state: dict, started) -> int | None:
+    first = state.get("first_byte_at")
+    if not first or not started:
+        return None
+    try:
+        return max(0, int((first - started) * 1000))
+    except (TypeError, ValueError):
+        return None
+
+
+async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None, observation=None, response_state=None, close_source=None, chat_include_usage=False, prefetch: bytes = b"", on_fault=None):
     """Relay native bytes; parse/observe off-loop and release before slow cleanup."""
     from http.client import HTTPException
     state = response_state if response_state is not None else {}
@@ -1693,13 +1828,20 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             observe.safe(observation, 'feed_line', bytes(observation_buffer))
             observation_buffer.clear()
 
+    # 首字节闸已经读过的那一块：先喂给它，后续仍然从 socket 读。
+    buffered: list = [prefetch] if prefetch else []
+
     def read_decode():
-        read1 = getattr(resp, 'read1', None)
-        if callable(read1):
-            raw = read1(64 * 1024)
+        nonlocal buffered
+        if buffered:
+            raw = buffered.pop(0)
         else:
-            readline = getattr(resp, 'readline', None)
-            raw = readline() if callable(readline) else resp.read(64 * 1024)
+            read1 = getattr(resp, 'read1', None)
+            if callable(read1):
+                raw = read1(64 * 1024)
+            else:
+                readline = getattr(resp, 'readline', None)
+                raw = readline() if callable(readline) else resp.read(64 * 1024)
         if not raw:
             return (b'', [], False)
         chunks, terminal_offset = decode(raw)
@@ -1718,8 +1860,10 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             if not line and (not chunks) and (not terminal_seen):
                 break
             for chunk in chunks:
+                _mark_first_byte(state)
                 yield chunk
             if shim is None and line:
+                _mark_first_byte(state)
                 yield line
             if terminal_seen:
                 if shim is not None and shim.error is not None:
@@ -1729,13 +1873,16 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             final_chunks, _ = await _thread_result(decode, final=True)
             observe_bytes(b'', final=True)
             for chunk in final_chunks:
+                _mark_first_byte(state)
                 yield chunk
             if shim is None and state.get('terminal_received'):
                 # The final data object may be complete without a blank line.
+                _mark_first_byte(state)
                 yield b'\n\n'
         if shim is not None:
             if not state.get('terminal_received'):
                 for chunk in await _thread_result(shim.end):
+                    _mark_first_byte(state)
                     yield chunk
         elif not state.get('terminal_received'):
             error = state.get('error')
@@ -1780,6 +1927,14 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             if stalled:
                 logger.warning("星驰上游静默超时（%.0fs 无数据）：%s",
                                _stream_idle_seconds(), str(error.get('message'))[:200])
+            # 读失败/静默超时是**这条链路**的问题：给这个号一个短冷却，别让下一条
+            # 请求立刻又落到同一个号上（2026-12-10：同号连续 4 次 0 token 读失败）。
+            # 只有「还没收到终态」才算链路的错 —— 已经收完终态再报错属于关闭噪音。
+            if on_fault is not None:
+                try:
+                    await on_fault(str(error.get('code') or 'upstream_transport_error'))
+                except Exception:  # noqa: BLE001 - 冷却失败不能影响收尾
+                    pass
             if shim is not None:
                 for chunk in shim.fail(error):
                     yield chunk
@@ -1832,6 +1987,16 @@ COMPACTION_HEADER = "X-Xingchi-Compaction"
 
 class CompactionBlocked(RuntimeError):
     """Cannot safely send this history; nothing is truncated or sent upstream."""
+
+
+class ContextBudgetExceeded(RuntimeError):
+    """请求体积超过上游上下文窗口，且发送前裁剪也放不下。
+
+    2026-12-09：5.7 MB / 183 条的 Codex 请求直连上游同样被
+    `context_length_exceeded` 打回 —— 也就是说这不是网关的转发问题，而是
+    「这条请求本来就装不下」。区别在于：上游要等 20~30 秒才回，这里**发送前
+    就地拒绝**，并把「多少 token、预算多少」直接写给客户端。
+    """
 
 
 def compact_turns_limit() -> int:
@@ -2116,7 +2281,7 @@ def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
 
 
 async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
-                                    compact_mode: str = "fold"):
+                                    compact_mode: str = "fold", proxy: str = ""):
     """Keep bounded same-account retries, with safety and progress before each send."""
     packed, stats = _compact_fold(body, turn_limit, compact_mode=compact_mode)
     if stats.get("blocked_reason"):
@@ -2127,8 +2292,13 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
         if stats.get("blocked_reason"):
             raise CompactionBlocked(stats["blocked_reason"])
         try:
+            open_kwargs = {"on_abandoned": _close_source}
+            if proxy:
+                # 只有真的配了出口才带这个关键字：没配时保持原来的调用形状，
+                # 老测试和「直连」语义都不受影响。
+                open_kwargs["proxy"] = proxy
             resp = await _thread_result(client.open_stream, "/v1/responses", packed, key,
-                                        on_abandoned=_close_source)
+                                        **open_kwargs)
             return resp, packed
         except client.UpstreamError as exc:
             reported = compaction.parse_upstream_reported_turns(exc.body) or 0
@@ -2300,7 +2470,54 @@ def _strip_history_reasoning(body: dict) -> tuple[dict, int]:
     return slim, dropped
 
 
-async def _open_upstream(key: str, body: dict):
+#: 每个号的出口绑定（只用于日志：出口变了要看得见，不然「为什么这个号突然被限」查不出来）
+_EGRESS_SEEN: dict[int, str] = {}
+_EGRESS_LOCK = threading.Lock()
+
+
+def _resolve_egress(acc) -> tuple[str, int]:
+    """给这个号的这次请求挑出口：账号绑定 > 全局出口（`admin.proxy_egress`）。
+
+    站点按**出口 IP** 限流，48 个号挤在一个本机出口上时轮号没用
+    （2026-12-09 归因）。这里接上已有的代理池：配了节点并打开全局出口，
+    星驰的推理请求就按节点分摊出去；没配就返回空串，保持原来的直连行为。
+    """
+    try:
+        from admin import proxy_egress
+        from admin.db import SessionLocal
+
+        with SessionLocal() as db:
+            url, endpoint_id = proxy_egress.resolve(db, acc)
+    except Exception:  # noqa: BLE001 - 出口解析失败不能把请求打挂
+        logger.warning("星驰出口解析失败，按直连发送", exc_info=True)
+        return "", 0
+    url = url or ""
+    aid = int(getattr(acc, "id", 0) or 0)
+    with _EGRESS_LOCK:
+        previous = _EGRESS_SEEN.get(aid, "")
+        if url != previous:
+            _EGRESS_SEEN[aid] = url
+            logger.info("星驰出口 account=%s %s", aid,
+                        (url.split("@")[-1] if "@" in url else url) or "direct(直连)")
+    return url, endpoint_id
+
+
+def _egress_note(endpoint_id: int, *, ok: bool, status: int = 0, text: str = "") -> None:
+    """把这次出口的成败记到代理池（节点挂了会被静默，轮换自动跳过它）。"""
+    if not endpoint_id:
+        return
+    try:
+        from admin import proxy_egress
+
+        if ok:
+            proxy_egress.note_ok(endpoint_id)
+        else:
+            proxy_egress.note_error(endpoint_id, status, text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _open_upstream(key: str, body: dict, *, proxy: str = ""):
     """Single guarded history boundary; default fold preserves complete history.
 
     Explicit MODE/MODE_FILE and legacy TURNS retain precedence. Off/shadow keep
@@ -2310,8 +2527,57 @@ async def _open_upstream(key: str, body: dict):
     body = _resolve_stateful(body)
     body = _cap_reasoning_effort(body)
     body, _dropped = _strip_history_reasoning(body)
+    # Codex 会把子代理的纯文本写进 encrypted_content；上游当密文解就整条失败。
+    # 这一步只把「假密文」还原成 input_text，真 Fernet 密文原样保留。
+    body, _repair_stats = _repair_encrypted_history(body)
+    # 体积预算（token）与轮次预算（条数）是两件事：compaction 只管后者。
+    # 这条闸在 compaction 之前，因为超了就根本不该发出去。
+    body, fit_stats = _fit_context(body)
+    if fit_stats.get("action") == "over":
+        from admin.platform.xingchi.services import fit_context as _fit
+        if _fit.should_send_anyway(fit_stats):
+            # 估算偏差范围内：放行，让上游用自己的 token 计数器判定。
+            # 我们的估算是保守值（3 字符/token），拿它当硬闸会误杀本来能过的请求。
+            logger.warning("星驰请求超出估算预算但仍照发：%s token / 预算 %s（差距在 %.1f 倍内）",
+                           fit_stats.get("before_tokens"), fit_stats.get("budget"),
+                           _fit.force_send_ratio())
+        else:
+            raise ContextBudgetExceeded(_fit.guard_message(fit_stats))
     mode, target = _compaction_policy()
-    return await _open_upstream_compaction(key, body, target, compact_mode=mode)
+    return await _open_upstream_compaction(key, body, target, compact_mode=mode,
+                                           proxy=proxy)
+
+
+def _fit_context(body: dict) -> tuple[dict, dict]:
+    """按 token 预算裁剪请求体（见 `services/fit_context.py`）。"""
+    try:
+        from admin.platform.xingchi.services import fit_context
+        if not fit_context.enabled():
+            return body, {"action": "kept", "disabled": True}
+        fitted, stats = fit_context.fit(body)
+    except Exception:  # noqa: BLE001 - 裁剪失败退回原样，别把请求搞坏
+        logger.warning("星驰上下文裁剪异常，按原样发送", exc_info=True)
+        return body, {"action": "kept", "error": True}
+    action = stats.get("action")
+    if action == "trimmed":
+        logger.warning("星驰请求超上下文预算：裁剪历史 %d 条（%s → %s token，预算 %s）",
+                       stats.get("dropped_items"), stats.get("before_tokens"),
+                       stats.get("after_tokens"), stats.get("budget"))
+    return fitted, stats
+
+
+def _repair_encrypted_history(body: dict) -> tuple[dict, dict]:
+    """把 Codex 写坏的 `encrypted_content`（纯文本）还原成 `input_text`。
+
+    见 `services/history_repair.py`：上游把该字段当 Fernet 密文解，
+    解不开就 `invalid_encrypted_content`，**整条请求失败**。
+    """
+    try:
+        from admin.platform.xingchi.services import history_repair
+        return history_repair.repair(body)
+    except Exception:  # noqa: BLE001 - 修不了就原样发，保持旧行为
+        logger.warning("星驰历史修复异常，按原样发送", exc_info=True)
+        return body, {"items": 0, "parts": 0}
 
 
 # True requires a callable; False requires an exported value. Tests prove that
@@ -2426,6 +2692,190 @@ async def _close_source(resp):
     except BaseException:
         pass
 
+
+#: 首字节闸：上游接上之后多久还不吐第一个字节就换号。
+#:
+#: 为什么要有（2026-12-09 20:38 现场）：一条请求挂了 10 分 50 秒才拿到首字，
+#: 最后 `upstream_stream_read_error`、0 token。上游「接了但排队」时网关只能干等，
+#: 客户端看到的就是彻底堵死。这里改成：等不到首字节就关掉、换下一个号重试，
+#: 客户端全程无感（还没给它写过任何字节）。
+FIRST_BYTE_ENV = "XINGCHI_FIRST_BYTE_SECONDS"
+FIRST_BYTE_DEFAULT = 75.0
+#: 首字节超时最多连续换几个号（再多就说明站点整体排队，不是号的错）
+FIRST_BYTE_RETRIES = 2
+
+
+def first_byte_seconds() -> float:
+    raw = (os.environ.get(FIRST_BYTE_ENV) or "").strip()
+    if not raw:
+        return FIRST_BYTE_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return FIRST_BYTE_DEFAULT
+    if value <= 0:
+        return 0.0        # 显式 0 = 关闭闸门（测试与排障都用这个）
+    return value if 5.0 <= value <= 600.0 else FIRST_BYTE_DEFAULT
+
+
+def _read_some(resp) -> bytes:
+    read1 = getattr(resp, "read1", None)
+    if callable(read1):
+        return read1(64 * 1024) or b""
+    readline = getattr(resp, "readline", None)
+    if callable(readline):
+        return readline() or b""
+    return resp.read(64 * 1024) or b""
+
+
+#: 首块里就是失败事件、而且**换号可能成功**的 code。
+#:
+#: `upstream_stream_read_error` / `stream_timeout` 是站点自己的中继读上游失败
+#: （2026-12-10 现场：gpt-6.1-sol 长上下文请求在 69~222 秒时收到它，0 token）。
+#: 这类失败在**客户端还没收到任何字节**的时候完全可以透明换号重试。
+_RETRYABLE_FIRST_EVENTS = frozenset({
+    "upstream_stream_read_error", "upstream_error", "upstream_transport_error",
+    "upstream_incomplete_stream", "stream_timeout", "rate_limit_exceeded",
+    "server_error", "overloaded", "internal_error",
+})
+
+
+def _first_event_failure(chunk: bytes) -> str:
+    """首块里如果已经是一条失败事件，返回它的 code；没有/没成形就返回空串。
+
+    只解析**完整的** `data: {...}` 行：半截 JSON 一律当作「还没成形」，
+    宁可让 `_relay` 继续走正常路径，也不能因为误判把好请求搅乱。
+    """
+    if not chunk:
+        return ""
+    for line in chunk.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("type") or "")
+        if kind not in ("error", "response.failed"):
+            continue
+        error = event.get("error")
+        if not isinstance(error, dict):
+            response = event.get("response")
+            error = response.get("error") if isinstance(response, dict) else None
+        if not isinstance(error, dict):
+            error = {}
+        return str(error.get("code") or error.get("type") or kind)
+    return ""
+
+
+def _first_event_retryable(code: str) -> bool:
+    """首块失败是不是「换个号可能就好了」。"""
+    return str(code or "").strip().lower() in _RETRYABLE_FIRST_EVENTS
+
+
+def _has_complete_data_line(chunk: bytes) -> bool:
+    """缓冲里有没有一条**完整**的 `data:` 行（以换行结尾）。
+
+    只认完整行：读边界上半截 JSON 不算「上游已经开始出内容」。
+    """
+    if not chunk:
+        return False
+    text = chunk.decode("utf-8", "replace")
+    for line in text.splitlines(keepends=True):
+        if not line.endswith(("\n", "\r")):
+            continue
+        if line.strip().startswith("data:"):
+            return True
+    return False
+
+
+#: 「上游接上之后一直吐心跳、却始终不出内容」的等待上限（秒）。
+#:
+#: 2026-12-10 现场：`gpt-6.1-sol` 的四条请求 ttfb 32~35 秒、只收到 45~51 字节，
+#: 接下来 5 分钟一个事件都没有（`observe` 里 `events=0`），最后客户端 299 秒
+#: 自己断开。那 51 字节是站点发的 SSE 注释心跳 —— 它让**socket 永不空闲**，
+#: 所以 `XINGCHI_STREAM_IDLE_SECONDS` 管不到这种情况。
+#:
+#: 这个闸门换一个口径：只等「真正的 data 事件」。等不到就换号重试 ——
+#: 此刻客户端只见过注释（SSE 语义上是空字节），换号对它完全透明。
+CONTENT_GATE_ENV = "XINGCHI_CONTENT_GATE_SECONDS"
+#: 默认 60 秒：实测这类长上下文请求的首个事件在 10~35 秒之间到，60 秒给了
+#: 约两倍余量；再长就等于让客户端替网关判死。最坏情况 3 个号 × 60 秒 = 180 秒，
+#: 仍在客户端 5 分钟耐心之内。
+CONTENT_GATE_DEFAULT = 60.0
+CONTENT_GATE_MAX = 300.0
+
+
+def content_gate_seconds() -> float:
+    """内容闸门秒数；0 = 关闭（只看首字节）。坏值一律回默认。"""
+    raw = (os.environ.get(CONTENT_GATE_ENV) or "").strip()
+    if not raw:
+        return CONTENT_GATE_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return CONTENT_GATE_DEFAULT
+    if value <= 0:
+        return 0.0
+    return value if 5.0 <= value <= CONTENT_GATE_MAX else CONTENT_GATE_DEFAULT
+
+
+async def _peek_first_content(resp, *, observation=None):
+    """读到**第一条完整的 data 事件**为止，最多等 `content_gate_seconds()` 秒。
+
+    返回值与 `_peek_first_byte` 一致：`b""` = 闸门关闭；`None` = 等不到内容
+    （调用方换号）；bytes = 累积的原始字节（原样交给 `_relay(prefetch=...)`）。
+    """
+    limit = content_gate_seconds()
+    if limit <= 0:
+        return b""
+    deadline = time.monotonic() + limit
+    buffered = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            observe.safe(observation, "content_gate_timeout", limit, len(buffered))
+            return None
+        try:
+            chunk = await asyncio.wait_for(asyncio.to_thread(_read_some, resp),
+                                           timeout=remaining)
+        except asyncio.TimeoutError:
+            observe.safe(observation, "content_gate_timeout", limit, len(buffered))
+            return None
+        except Exception:  # noqa: BLE001 - 读失败等同于没拿到内容
+            observe.safe(observation, "content_gate_read_error", len(buffered))
+            return None
+        if not chunk:
+            # 上游 EOF：已经收到什么就交给 `_relay` 走正常收尾路径。
+            return buffered
+        buffered += chunk
+        if _has_complete_data_line(buffered):
+            return buffered
+
+
+async def _peek_first_byte(resp, *, observation=None):
+    """在上游吐第一个字节之前最多等 `first_byte_seconds()` 秒。
+
+    返回 `b""` 表示闸门关闭（不等）；返回 `None` 表示超时/读取失败，调用方应当
+    关掉这条连接换号重试；返回 bytes 表示拿到了首块，交给 `_relay(prefetch=...)`。
+    """
+    limit = first_byte_seconds()
+    if limit <= 0:
+        return b""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_read_some, resp), timeout=limit)
+    except asyncio.TimeoutError:
+        observe.safe(observation, "first_byte_timeout", limit)
+        return None
+    except Exception:  # noqa: BLE001 - 读失败等同于没拿到首字节
+        return None
+
 async def _await_cleanup(value):
     if inspect.isawaitable(value):
         try:
@@ -2467,6 +2917,40 @@ def _session_call(fn, *args, **kwargs):
         return fn(db, *args, **kwargs)
     finally:
         db.close()
+
+
+#: 流式读失败后给该号的冷却分钟数。
+#:
+#: 为什么是「分钟」而不是直接摘号：站点那边这类失败（`upstream_stream_read_error`
+#: / `stream_timeout`）大多是它自己的中继问题，号本身还是好的；2 分钟足够让
+#: 轮转把下一条请求分到别的号上，又不会真的减少可用容量。
+STREAM_FAULT_COOLDOWN_MINUTES = 2
+
+
+def _stream_fault_hook(acc):
+    """构造 `_relay(on_fault=...)` 用的回调：流读失败时给该号一个短冷却。
+
+    2026-12-10 现场：gpt-6.1-sol 的长上下文请求连续 4 次在 69~222 秒时收到
+    `upstream_stream_read_error`，全是 0 token，而且**全落在同一个号上**。
+    链路坏了却还在接单，下一条请求接着踩同一个坑 —— 加一个短冷却让轮转绕开它。
+    """
+    account_id = int(getattr(acc, "id", 0) or 0)
+
+    async def note(kind: str) -> None:
+        if not account_id:
+            return
+
+        def action(db):
+            from admin.models import Account
+
+            row = db.get(Account, account_id)
+            if row is not None:
+                xaccounts.cooldown(db, row, STREAM_FAULT_COOLDOWN_MINUTES,
+                                   ("stream:%s" % (kind or "read_error"))[:120])
+
+        await _thread_result(_session_call, action)
+
+    return note
 
 def _select_held_account(exclude, session_key, observation, key=None, *, reuse_owner=True):
     # Keep selection and hold atomic relative to other gateway selections.
@@ -2663,6 +3147,12 @@ class _OwnedStreamingResponse(StreamingResponse):
                 await self._close_owned()
 
 async def _models_response(api_key=None):
+    guard = _upstream_guard("models")
+    if guard is not None:
+        return _upstream_down(guard, path="/v1/models")
+    limited = await _wait_or_rate_limited("/v1/models")
+    if limited is not None:
+        return limited
     acc, info, model_lease = await _thread_result(
         _select_held_account, set(), "", None, api_key,
         on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
@@ -2671,11 +3161,14 @@ async def _models_response(api_key=None):
 
     def list_models_owned():
         try:
+            if proxy_url:
+                return client.list_models(info["key"], proxy=proxy_url)
             return client.list_models(info["key"])
         finally:
             if model_lease is not None:
                 model_lease.release()
 
+    proxy_url, _egress_id = await _thread_result(_resolve_egress, acc)
     try:
         models = await _thread_result(list_models_owned)
     except client.UpstreamError as exc:
@@ -2686,7 +3179,15 @@ async def _models_response(api_key=None):
 
 async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -> object:
     tried, last_error = set(), None
+    first_byte_failures = 0
+    prefetch = b""
     started = time.perf_counter()
+    guard = _upstream_guard()
+    if guard is not None:
+        return _upstream_down(guard, path=path)
+    limited = await _wait_or_rate_limited(path)
+    if limited is not None:
+        return limited
     if mode == "chat":
         try:
             prepared_chat = chat_to_responses(body)
@@ -2726,6 +3227,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
     try:
         for attempt in range(MAX_ATTEMPTS):
             resp, source_closed = None, False
+            prefetch = b""
             acc, info, lease = await _thread_result(
                 _select_held_account, tried, affinity_key, observation, api_key,
                 reuse_owner=reuse_owner,
@@ -2747,6 +3249,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 upstream_body["model"] = model
                 upstream_body["stream"] = True
             request_body = upstream_body
+            _egress_id = 0
             try:
                 generation = info.get("affinity_selection_generation")
                 identity = info.get("affinity_selection_identity")
@@ -2759,10 +3262,88 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     release()
                     continue
                 observe.safe(observation, "attempt")
-                resp, upstream_body = await _open_upstream(key, upstream_body)
+                proxy_url, _egress_id = await _thread_result(_resolve_egress, acc)
+                if proxy_url:
+                    resp, upstream_body = await _open_upstream(key, upstream_body,
+                                                               proxy=proxy_url)
+                else:
+                    # 没配出口就保持原来的调用形状（直连语义不变，老测试也不用改）
+                    resp, upstream_body = await _open_upstream(key, upstream_body)
+                if _egress_id:
+                    await _thread_result(_egress_note, _egress_id, ok=True)
+                # ---- 首字节闸 / 内容闸（2026-12-10 接线）-------------------
+                #
+                # 以前这里是空的 `prefetch = b""`，注释写着「合成测试源对读取
+                # 次数有严格约定」。代价是上游「接了但不吐字」时网关只能干等：
+                # 实测有请求挂 10 分 50 秒才拿到首字，最后 0 token 失败。
+                #
+                # 现在分两层：
+                #   · 内容闸（默认 90s）：只等**真正的 data 事件**。站点会发 SSE
+                #     注释心跳，那玩意儿让 socket 永不空闲，`STREAM_IDLE` 管不到；
+                #     只吐心跳不出内容，一样是坏的，直接换号。
+                #   · 首字节闸（默认 75s）：内容闸关掉时的回退口径。
+                # 两条都在「客户端还没收到任何字节」时触发，换号对它完全透明。
+                # 测试统一用 `XINGCHI_FIRST_BYTE_SECONDS=0` 关掉闸门
+                # （见 tests/conftest.py 与 tests/helpers/native_sandbox.py）。
+                # `XINGCHI_FIRST_BYTE_SECONDS=0` 是「两条闸门都关」的总开关：
+                # 合成测试源不希望被提前读走任何字节。
+                if first_byte_seconds() <= 0:
+                    prefetch = b""
+                elif content_gate_seconds() > 0:
+                    prefetch = await _peek_first_content(resp, observation=observation)
+                else:
+                    prefetch = await _peek_first_byte(resp, observation=observation)
+                if prefetch is None:
+                    first_byte_failures += 1
+                    waited = content_gate_seconds() or first_byte_seconds()
+                    last_error = "上游 %.0fs 没有给出任何内容事件" % waited
+                    observe.safe(observation, "content_gate", first_byte_failures, waited)
+                    # 号本身不一定坏（多为站点排队/该号被限流），只给很短的冷却，
+                    # 让本轮换号、也避免同一号被连着重试。
+                    await _thread_result(_account_action, xaccounts.cooldown, acc, 2,
+                                         "content_gate_timeout")
+                    release()
+                    await close_owned()
+                    logger.warning("星驰上游 %.0fs 只发心跳不出内容，换号重试第 %d 次 account=%s",
+                                   waited, first_byte_failures, acc.id)
+                    if first_byte_failures > FIRST_BYTE_RETRIES:
+                        return failed(504, "upstream_content_timeout",
+                                      "上游接下请求后 %.0fs 没有返回任何内容事件"
+                                      "（站点排队 / 该号被限流）" % waited)
+                    continue
+                # ---- 首块就是失败事件时，同样换号 --------------------------
+                #
+                # 站点自己的中继会在**首块**直接回 `response.failed`
+                # （code=`upstream_stream_read_error` / `stream_timeout`），
+                # 2026-12-10 的 0-token 失败大多属于这一类。此刻客户端还没
+                # 收到任何字节，换号重试是纯收益；等 `_relay` 跑起来就只能
+                # 把失败原样转给客户端了。
+                first_fault = _first_event_failure(prefetch)
+                if first_fault and _first_event_retryable(first_fault):
+                    first_byte_failures += 1
+                    last_error = first_fault
+                    observe.safe(observation, "first_event_failed", first_fault,
+                                 first_byte_failures)
+                    await _thread_result(_account_action, xaccounts.cooldown, acc, 2,
+                                         first_fault)
+                    release()
+                    await close_owned()
+                    logger.warning("星驰首块即失败 %s，换号重试第 %d 次 account=%s",
+                                   first_fault, first_byte_failures, acc.id)
+                    if first_byte_failures > FIRST_BYTE_RETRIES:
+                        return failed(502, first_fault,
+                                      "上游在返回首块时即失败（%s），已换 %d 个号重试"
+                                      % (first_fault, first_byte_failures))
+                    continue
             except client.UpstreamError as exc:
                 observe.safe(observation, "upstream_error", exc.status)
                 last_error = f"{exc.status} {exc.body[:120]}"
+                if _egress_id:
+                    await _thread_result(_egress_note, _egress_id, ok=False,
+                                         status=exc.status, text=exc.body)
+                if exc.status == 429:
+                    # 站点级限流：轮号没用（出口 IP 才是被限的对象），退避才是解
+                    _note_rate_limit("http_429")
                 if exc.status in _SWITCH_STATUS:
                     await _thread_result(_account_action, xaccounts.cooldown, acc, 10, last_error)
                     release()
@@ -2782,9 +3363,16 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             except CompactionBlocked as exc:
                 return failed(422, "compaction_unsupported", "无法安全折叠此请求（" + str(exc)
                               + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
+            except ContextBudgetExceeded as exc:
+                # 发送前就地拒绝：不冷却账号、不重试（换哪个号都装不下）
+                return failed(413, "context_length_exceeded", str(exc),
+                              typ="invalid_request_error")
             except Exception as exc:
                 observe.safe(observation, "transport_error", exc, stage="connect")
                 last_error = str(exc)[:160]
+                if _egress_id:
+                    await _thread_result(_egress_note, _egress_id, ok=False,
+                                         status=0, text=str(exc))
                 await _thread_result(_account_action, xaccounts.cooldown, acc, 3, last_error)
                 release()
                 continue
@@ -2824,7 +3412,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     if balance_invalidated:
                         await _await_cleanup(finish_balance_owned())
                     await _await_cleanup(_thread_result(_bill, request, acc, model, usage_sink,
-                        started=started, error=response_state.get("error_kind", "")))
+                        started=started, error=response_state.get("error_kind", ""),
+                        ttfb_ms=_first_byte_ms(response_state, started)))
                     observe.safe(observation, "finish", "http_error" if out.status_code >= 400 else "eof",
                                  http_status=out.status_code, error_kind=response_state.get("error_kind", ""))
                     return out
@@ -2866,14 +3455,18 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                         expected_identity=_identity,
                         bill=lambda: _bill(request, _acc, model, _usage, started=started,
                             error=response_state.get("error_kind", ""),
+                            ttfb_ms=_first_byte_ms(response_state, started),
                             latency_ms=int((time.perf_counter() - started) * 1000)))
                 return _thread_result(_bill, request, _acc, model, _usage, started=started,
                     error=response_state.get("error_kind", ""),
+                    ttfb_ms=_first_byte_ms(response_state, started),
                     latency_ms=int((time.perf_counter() - started) * 1000))
 
             out = _OwnedStreamingResponse(
                 _relay(resp, mode=mode, model=model, usage_sink=usage_sink, on_close=finish_owned,
+                       prefetch=prefetch,
                        observation=observation, response_state=response_state, close_source=close_owned,
+                       on_fault=_stream_fault_hook(acc),
                        chat_include_usage=mode == "chat" and (body.get("stream_options") or {}).get("include_usage") is True),
                 media_type="text/event-stream", headers={"Cache-Control": "no-store",
                     "X-Xingchi-Account": str(acc.id),

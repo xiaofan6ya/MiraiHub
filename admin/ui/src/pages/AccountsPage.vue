@@ -20,7 +20,7 @@
  * meta 显示「N 个账号 · N 个冷却」。
  */
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch } from 'vue'
-import { NDropdown, NInput, NInputNumber, NModal, NSwitch, type DropdownOption } from 'naive-ui'
+import { NDropdown, NInput, NInputNumber, NModal, NSelect, NSwitch, type DropdownOption } from 'naive-ui'
 import { ChevronDown, Download, MoreHorizontal, Plus } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
 import { Btn, ErrorBlock, JobProgress, type JobItem, type SorterPayload } from '@/components'
@@ -29,7 +29,7 @@ import { registerCommand } from '@/layout/commandRegistry'
 import { usePlatformStore } from '@/stores/platform'
 import { fmtCredit, fmtInt } from '@/utils/format'
 import { failureText } from '@/utils/error'
-import { ApiError, isAbortError, download, http } from '@/api/http'
+import { ApiError, isAbortError, http } from '@/api/http'
 import {
   accountFeatures,
   accountTabCounts,
@@ -37,7 +37,8 @@ import {
   bulkAccounts,
   exportAccountsAsync,
   isAccountExportConfirmRequired,
-  exportTokenOf,
+  exportFileOf,
+  type AccountExportFile,
   filterAccountRows,
   getTodayUsage,
   jobDoneText,
@@ -73,6 +74,9 @@ import JobDetailDrawer from './accounts/JobDetailDrawer.vue'
 import type { AddDrawerKind, BulkAction, DetailActionKey } from './accounts/types'
 import { useAccountActions } from './accounts/useAccountActions'
 import AccountsJobBar from './accounts/AccountsJobBar.vue'
+import ExportFileStatus from './accounts/ExportFileStatus.vue'
+import { copyText } from '@/composables/useCopy'
+import { ExportCancelled, revealSavedExport, saveExportedFile, type SavedExport } from '@/platform/exportFile'
 
 const toast = useToast()
 const { t } = useI18n()
@@ -307,7 +311,7 @@ async function confirmSecretExport(body: Parameters<typeof exportAccountsAsync>[
 }
 
 async function startExport(body: Parameters<typeof exportAccountsAsync>[0]): Promise<void> {
-  if (exportBusy.value) return
+  if (exportBusy.value || pendingExport.value || exportSaving.value) return
   if (!(await confirmSecretExport(body))) return
   exportBusy.value = true
   try {
@@ -333,7 +337,7 @@ async function exportFiltered(): Promise<void> {
     toast.warning(t('page.accounts.exportEmpty'))
     return
   }
-  await startExport({ ids: rows.map((row) => row.id), format: 'raw' })
+  await startExport({ ids: rows.map((row) => row.id), format: 'backup' })
 }
 
 /* ------------------------------------------------------------------ *
@@ -345,6 +349,44 @@ const jobVisible = ref(false)
 let autoHideTimer: number | null = null
 const jobDetailOpen = ref(false)
 const pendingExport = ref(false)
+const exportFile = ref<AccountExportFile | null>(null)
+const savedExport = ref<SavedExport | null>(null)
+const exportSaving = ref(false)
+const exportSaveError = ref('')
+
+async function saveExport(file: AccountExportFile): Promise<void> {
+  if (exportSaving.value) return
+  exportFile.value = file
+  savedExport.value = null
+  exportSaveError.value = ''
+  exportSaving.value = true
+  try {
+    const saved = await saveExportedFile(file, { throwIfFailed: true })
+    savedExport.value = saved
+    toast.success(t(saved.kind === 'browser' ? 'page.accounts.exportDownloadStarted' : 'page.accounts.exportSaved',
+      { path: saved.path || saved.filename }), { duration: 8000,
+      action: saved.kind === 'browser' ? undefined : { label: t('page.accounts.exportOpenFolder'), run: async () => {
+        if (!(await revealSavedExport(saved))) toast.warning(t('page.accounts.exportOpenFailed'))
+      } } })
+  } catch (error) {
+    if (error instanceof ExportCancelled) toast.info(t('page.accounts.exportSaveCancelled'))
+    else {
+      exportSaveError.value = failureText(t('page.accounts.downloadFailed'), error)
+      toast.error(exportSaveError.value)
+    }
+  } finally { exportSaving.value = false }
+}
+
+async function openExportLocation(): Promise<void> {
+  if (!savedExport.value) return
+  if (!(await revealSavedExport(savedExport.value))) toast.warning(t('page.accounts.exportOpenFailed'))
+}
+
+async function copyExportLocation(): Promise<void> {
+  const value = savedExport.value?.path || savedExport.value?.filename || ''
+  if (!value) return
+  if (await copyText(value)) toast.success(t('common.copied'))
+}
 let rewardJobContext: (() => boolean) | null = null
 let rewardJobRevision = 0
 let rewardPageActive = true
@@ -392,7 +434,7 @@ const job = useJob(undefined, {
     const raw = snapshot as unknown as AccountJobSnapshot
     const data = rewardJobContext || isXingchiRewardJob(raw) ? toXingchiRewardJobSnapshot(raw, t) : raw
     if (data.status === 'failed') toast.error(jobDoneText(data, t))
-    else toast.success(jobDoneText(data, t))
+    else if (!pendingExport.value) toast.success(jobDoneText(data, t))
     // 星驰批量注册这类长任务：跑完留 6 秒（够点「查看详情」）再收起浮层，
     // 不然会一直挡在右下角。用户点 × 或「隐藏」仍然立即消失。
     const finishedTitle = String(data.title || '')
@@ -405,12 +447,8 @@ const job = useJob(undefined, {
     }
     if (pendingExport.value) {
       pendingExport.value = false
-      const token = exportTokenOf(data)
-      if (token) {
-        void download('/api/accounts/export-download', { token }).catch((error: unknown) => {
-          toast.error(failureText(t('page.accounts.downloadFailed'), error))
-        })
-      }
+      const file = data.status === 'finished' ? exportFileOf(data) : null
+      if (file) void saveExport(file)
     }
     void load()
   },
@@ -499,7 +537,7 @@ const rewardLogTarget = ref<{ id: number; name: string } | null>(null)
 async function onRowAction(row: AccountRow, key: string): Promise<void> {
   if (key === 'copy-password') {
     // 批量建的号密码是随机生成的，站方要求重登 / 改密时只能靠它。
-    const password = String((row.raw as Record<string, unknown> | undefined)?.password || '')
+    const password = String(row.raw?.password || '')
     if (!password) {
       toast.warning(t('page.accounts.copyPasswordMissing'))
       return
@@ -1096,13 +1134,13 @@ watch(statusTab, () => {
         </label>
         <label style="display: flex; align-items: center; gap: 6px; font-size: 13px">
           <span>清理方式</span>
-          <select
-            v-model="autofillCfg.cleanup_mode"
-            style="padding: 4px 6px; border-radius: 6px; border: 1px solid var(--mh-border, #333); background: transparent; color: inherit"
-          >
-            <option value="disable">标记停用（可逆）</option>
-            <option value="delete">直接删除</option>
-          </select>
+          <NSelect
+            v-model:value="autofillCfg.cleanup_mode"
+            aria-label="清理方式"
+            :options="[{ label: '标记停用（可逆）', value: 'disable' }, { label: '直接删除', value: 'delete' }]"
+            size="small"
+            style="width: 180px"
+          />
         </label>
       </div>
       <div style="display: flex; align-items: center; gap: 10px; margin-top: 10px">
@@ -1136,6 +1174,9 @@ watch(statusTab, () => {
         @view="showJobDetail"
         @hide="hideJobBar"
       />
+
+      <ExportFileStatus v-if="exportFile" :file="exportFile" :saved="savedExport" :saving="exportSaving"
+        :error="exportSaveError" @save="saveExport(exportFile!)" @reveal="openExportLocation" @copy="copyExportLocation" />
 
       <p v-if="isXingchi && rewardFailed" class="acc-reward-note" role="status">
         {{ t('page.accounts.rewardStatusLoadFailed') }}

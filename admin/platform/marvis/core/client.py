@@ -370,7 +370,7 @@ def fetch_wallet(credential: dict, realm: str = "cn", *, account_id: int = 0) ->
 
 
 def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
-                            account_id: int = 0):
+                            account_id: int = 0, _qimei_retry: bool = False):
     """打开模型网关的 SSE 流，**原样**返回 `HTTPResponse` 交给上层转发。
 
     「不指定出口」的那一半实现：出口由 `open_chat_stream()` 绑好再进来，
@@ -464,6 +464,31 @@ def _open_chat_stream_direct(credential: dict, realm: str, body: dict, *,
             payload = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            exc.close()
+        if exc.code == 503 and not _qimei_retry:
+            try:
+                from . import qimei_assign, uskey
+
+                if (os.environ.get("MARVIS_QIMEI36") or "").strip():
+                    raise qimei_assign.QimeiPoolError("shared device override prevents recovery")
+                ext = json.loads(headers.get("Ual-Access-MarvisExt") or "{}")
+                qimei_assign.refresh_after_503(
+                    uskey.account_key_of(acct), expected_qimei=ext.get("qimei36", ""))
+            except Exception as recovery_error:  # noqa: BLE001
+                logger.warning("Marvis 503 QIMEI regeneration failed | acc=%s error=%s",
+                               account_id, type(recovery_error).__name__)
+            else:
+                logger.info("Marvis 503 QIMEI replaced; signing one retry | acc=%s",
+                            account_id)
+                try:
+                    return _open_chat_stream_direct(credential, realm, body,
+                                                    account_id=account_id, _qimei_retry=True)
+                except UpstreamError as retry_error:
+                    # Preserve the retry budget if an egress network failure
+                    # causes open_chat_stream to fall back to the platform.
+                    retry_error.qimei_retried = True
+                    raise
         kind = _classify(exc.code, payload)
         note_sentinel(realm, account_id, kind, code=str(exc.code),
                       status=exc.code, detail=payload)
@@ -488,9 +513,8 @@ def open_chat_stream(credential: dict, realm: str, body: dict, *,
     ## 回退的边界（只在**传输层**失败时回退）
 
     `kind == "network"` 意味着请求没到达上游（连不上出口、TLS 断了、
-    超时），这时换出口重发是安全的。`4xx/5xx` 与业务错误**已经到过上游**，
-    重发就是二次记账 + 可能触发更重的风控 —— 那类错误原样抛给上层，走既有
-    的换号 / 冷却路径。
+    超时），这时换出口重发是安全的。上游 HTTP 503 会先在同一出口尝试
+    一次 QIMEI 换绑重签；其它 HTTP/业务错误交给上层处理。
     """
     proxy = _egress_proxy(account_id)
     if not proxy:
@@ -503,9 +527,13 @@ def open_chat_stream(credential: dict, realm: str, body: dict, *,
     except UpstreamError as exc:
         if exc.kind != "network":
             raise
+        qimei_retried = getattr(exc, "qimei_retried", False)
         logger.warning("出口 %s 不可用，回退平台出口 | acc=%s err=%s",
                        proxy, account_id, exc.detail or exc.message)
     with _egress_bound(""):
+        if qimei_retried:
+            return _open_chat_stream_direct(credential, realm, body,
+                                            account_id=account_id, _qimei_retry=True)
         return _open_chat_stream_direct(credential, realm, body,
                                         account_id=account_id)
 

@@ -34,6 +34,7 @@ def _task_runners() -> dict:
     from admin.platform.xingchi import platform_gateway as _pg
 
     from admin.platform.xingchi.routers import accounts as _routes
+    from admin.platform.xingchi.services import healthcheck as _health
 
     return {
         "xingchi_autofill": _routes._run_autofill,
@@ -42,6 +43,8 @@ def _task_runners() -> dict:
         # 兼容旧任务名：手动触发仍只做签到；自动排期已迁到 xingchi_rewards。
         "xingchi_rewards": _pg._run_rewards_all,
         "xingchi_refresh_balance": _pg._run_refresh_balance,
+        # 上游健康检查：分层探针 + 熔断，见 services/healthcheck.py
+        "xingchi_health": _health.task_health_probe,
     }
 
 
@@ -58,7 +61,9 @@ def install() -> None:
         enabled=True,
         # 站点没有可扫描的桌面客户端登录态：凭证来自「浏览器注册 + 站点 API」。
         supports_local_scan=False,
-        auth_mode="import-only",
+        # 用 device-auth 而不是 import-only：前端按 `auth_mode === 'import-only'`
+        # 判定 importOnly，会把「批量注册」入口整个隐藏掉。
+        auth_mode="device-auth",
         # 转发入口（dispatch 调用）：模块需提供 PATHS 与 async dispatch(request, path)
         gateway="admin.platform.xingchi.gateway",
         # 管理契约（账号池 / 任务 / 概览卡片）
@@ -78,11 +83,12 @@ def install() -> None:
               "账号按轮次用量轮换，到线自动换下一个号",
         extra={
             "task_runners": list(_task_runners().keys()),
-            # 交互式浏览器登录 / 单次随机注册；本声明不禁用现有批量注册 API。
-            "actions": ["browser-login", "random-register", "checkin", "refresh-quota", "import", "export"],
+            # 交互式浏览器登录 / 单次随机注册 / 批量注册（程序化建号）
+            "actions": ["browser-login", "random-register", "batch-register",
+                        "checkin", "refresh-quota", "import", "export"],
             "quota_unit": "round",
             "quota_unit_label": "轮次",
-            "batch_register": False,
+            "batch_register": True,
         },
     ))
     logger.debug("星驰公益站平台已登记：%s", PLATFORM)
