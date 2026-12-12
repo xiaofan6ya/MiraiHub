@@ -109,11 +109,14 @@ class Settings:
     # 后端（CodeBuddy / WorkBuddy）
     BACKEND = os.getenv("ADMIN_BACKEND", "https://copilot.tencent.com")
 
-    # 本机 WorkBuddy/CodeBuddy 桌面端登录态目录（用于「扫描本机 / 注入切换」）
-    CLIENT_AUTH_DIR = os.getenv(
-        "ADMIN_CLIENT_AUTH_DIR",
-        r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth",
-    )
+    # 本机 WorkBuddy/CodeBuddy 桌面端登录态目录（用于「扫描本机 / 注入切换」）。
+    #
+    # **留空 = 自动探测**，别在这里写死默认路径：5.13 起当前登录态搬到了
+    # `%USERPROFILE%\.workbuddy\auth`，旧版的
+    # `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth` 只作为回退（#191）。
+    # 探测逻辑只有一份，见 `admin/client_paths.py`；消费方一律调
+    # `admin.client_paths.auth_dir()`，不要再各自兜底。
+    CLIENT_AUTH_DIR = os.getenv("ADMIN_CLIENT_AUTH_DIR", "").strip()
 
     # 管理后台登录
     #
