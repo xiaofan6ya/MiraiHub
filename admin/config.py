@@ -324,9 +324,30 @@ class Settings:
     #: 该后端无此模型（code 11102）的负缓存 TTL（秒）。重试无意义，只能换模型/换号。
     MODEL_BLOCK_SECONDS = int(os.getenv("ADMIN_POOL_MODEL_BLOCK", "21600"))
     #: token 保活定时任务的整点（本地时区）。留空则用默认 [22]。
+    #:
+    #: 只在「每天整点」的旧节奏下生效（见 KEEPALIVE_INTERVAL_MINUTES）。
     _raw_keepalive = os.getenv("ADMIN_KEEPALIVE_HOURS", "22")
     KEEPALIVE_HOURS = [int(x) for x in _raw_keepalive.replace("，", ",").split(",")
                        if x.strip().isdigit()] or [22]
+    #: token 保活的默认实际执行间隔（分钟）。0 = 回到「每天在 KEEPALIVE_HOURS 整点」。
+    #:
+    #: ## 为什么默认是 4 小时（#190）
+    #:
+    #: `preset` 模式下 `next_run_at()` 对保活只认 `_next_keepalive_at()` 的整点
+    #: 预设，`interval_minutes` 根本不参与计算 —— 界面上把 1440 改成 120，实际
+    #: 仍然一天只跑一次（#190 报的就是这个）。
+    #:
+    #: 而部署观测里，低流量账号从最后一次成功上游活动到
+    #: `refresh token revoked`（code 12153）只有 5.2~6.0 小时；
+    #: 「每天一次」的空档（23~24 小时）远长于这个窗口，凭证被吊销只是时间问题。
+    #: 240 分钟把空档压到 4 小时（含 ±7 分钟抖动），短于观测到的失效窗口。
+    #:
+    #: 想保留「夜里一个整点」的老节奏：设 0。
+    _raw_keepalive_interval = os.getenv("ADMIN_KEEPALIVE_INTERVAL_MINUTES", "240").strip()
+    try:
+        KEEPALIVE_INTERVAL_MINUTES = int(_raw_keepalive_interval)
+    except ValueError:
+        KEEPALIVE_INTERVAL_MINUTES = 240
     #: token 保活是否启用。
     KEEPALIVE_ENABLED = os.getenv("ADMIN_KEEPALIVE_ENABLED", "1") != "0"
     #: 保活/批量任务里账号之间的最小间隔（秒），避免批量请求被识别为机器行为。

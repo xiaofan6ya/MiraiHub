@@ -19,7 +19,7 @@ from admin.models import Schedule, SystemSetting
 from admin.config import settings
 from admin import maintenance
 from sqlalchemy import func, or_
-from admin.schedule_timing import timing_of, next_run_at
+from admin.schedule_timing import ScheduleTiming, timing_of, next_run_at
 from collections import Counter
 
 _logger = logging.getLogger(__name__)
@@ -2322,20 +2322,68 @@ def ensure_growth_schedules(db):
         db.commit()
 
 
+#: 旧版本给保活任务写的 interval_minutes（「每天一次」）。
+#: 存量记录里等于这个值 = 用户从没改过间隔。
+_KEEPALIVE_DAILY_MINUTES = 1440
+#: 保活间隔的下限（分钟）。再短就是无意义的刷票，也容易撞上游限流。
+_KEEPALIVE_MIN_INTERVAL_MINUTES = 30
+#: 配置读不出来时的兜底间隔（分钟）。
+_KEEPALIVE_FALLBACK_INTERVAL_MINUTES = 240
+
+
+def keepalive_default_interval_minutes() -> int:
+    """保活任务的默认执行间隔（分钟）；0 表示保留「每天一个本地整点」。
+
+    ## 为什么默认 4 小时（#190）
+
+    `preset` 模式下 `next_run_at()` 对保活只认 `_next_keepalive_at()` 的整点
+    预设，`interval_minutes` 不参与计算 —— 界面上把 1440 改成 120，实际仍然
+    一天一次，用户完全看不出区别。而部署观测里，低流量账号从最后一次成功
+    上游活动到 `refresh token revoked`(12153) 只有 5.2~6.0 小时，23~24 小时的
+    空档长得足以让凭证在两轮保活之间被吊销。
+
+    所以默认改成 interval 模式 + 240 分钟：空档 4 小时（抖动 ±7 分钟），
+    短于观测到的失效窗口。老节奏用 `ADMIN_KEEPALIVE_INTERVAL_MINUTES=0` 保留。
+    """
+    try:
+        minutes = int(getattr(settings, "KEEPALIVE_INTERVAL_MINUTES",
+                              _KEEPALIVE_FALLBACK_INTERVAL_MINUTES))
+    except (TypeError, ValueError):
+        minutes = _KEEPALIVE_FALLBACK_INTERVAL_MINUTES
+    if minutes <= 0:
+        return 0
+    return max(_KEEPALIVE_MIN_INTERVAL_MINUTES, minutes)
+
+
 def ensure_keepalive_schedule(db):
-    """补齐 token 保活定时任务（幂等）。
+    """补齐 / 修正 token 保活定时任务（幂等）。
 
-    为什么用「每天的整点」而不是固定 interval：上游登录态的失效是按自然时间
-    推进的，保活要在**没人用号的时候**做（夜里），这样既不影响白天请求，
-    又保证第二天早上所有号都是热的。
+    ## 默认节奏：每 4 小时（#190，2026-12-12）
 
-    参考实现（internal/scheduler/scheduler.go）默认 KeepaliveHours=[22]，
-    即每晚 22 点。我们沿用这个思路：默认 22 点，可用
-    ADMIN_KEEPALIVE_HOURS 配置多个小时（逗号分隔），或设
-    ADMIN_KEEPALIVE_ENABLED=0 关闭。
+    保活的目的是让账号的上游会话别闲置到被吊销，所以节奏要短于吊销窗口。
+    现在默认写成 **interval 模式 + `KEEPALIVE_INTERVAL_MINUTES`（240）分钟**，
+    而不是「每天一个整点」—— 后者在 `preset` 模式下会让 `interval_minutes`
+    变成摆设（`next_run_at()` 直接 `return _next_keepalive_at(now)`）。
 
-    这里把 interval_minutes 设为 1440（每天一次），并且只在到期时才真正执行
-    —— 见 _keepalive_due。
+    ## 老节奏没删
+
+    「每天在 `ADMIN_KEEPALIVE_HOURS` 整点跑」仍然是可用的显式选项，三种方式
+    回到它：`ADMIN_KEEPALIVE_INTERVAL_MINUTES=0`、界面把周期选成「系统预设」
+    （timing_config 里写明 preset）、或直接改库。
+
+    ## 存量记录迁移
+
+    旧版本建的是空 `timing_config` + `interval_minutes=1440`。空值代表
+    「用户没选过周期」，所以升级时迁移到 interval 模式；但间隔数字要分清：
+
+      * 还是 1440（从没改过）→ 用新默认 240；
+      * 被用户改过（#190 里的 120）→ **保留用户的数字**，只切模式，
+        让它真的按填的分钟数跑；
+      * `timing_config` 里显式写了周期（preset / daily / weekly / monthly）
+        → 一个字都不动。
+
+    迁移只做一次：写完 timing_config 后本函数后续启动会走上面的早退分支。
+    `next_run_at` 只**向前**对齐 —— 推迟本来就该执行的保活是危险的。
     """
     if not settings.KEEPALIVE_ENABLED:
         # 显式关闭：若存在则禁用（不删除，保留后台可见与手动触发能力）
@@ -2345,33 +2393,64 @@ def ensure_keepalive_schedule(db):
             db.commit()
         return
 
+    minutes = keepalive_default_interval_minutes()
     row = db.query(Schedule).filter(Schedule.task == "keepalive_tokens").first()
     if row is None:
         now = datetime.utcnow()
-        target = _next_keepalive_at(now)
-        db.add(Schedule(name="每日 token 保活刷新", task="keepalive_tokens",
-                        interval_minutes=1440, enabled=1, next_run_at=target))
+        if minutes > 0:
+            db.add(Schedule(name="每日 token 保活刷新", task="keepalive_tokens",
+                            interval_minutes=minutes, enabled=1,
+                            timing_config=ScheduleTiming(mode="interval").json(),
+                            next_run_at=now + timedelta(minutes=minutes)))
+        else:
+            db.add(Schedule(name="每日 token 保活刷新", task="keepalive_tokens",
+                            interval_minutes=_KEEPALIVE_DAILY_MINUTES, enabled=1,
+                            next_run_at=_next_keepalive_at(now)))
         db.commit()
         return
 
-    # ---- 存量记录自愈 ----
-    if timing_of(row).mode != "preset":
+    # ---- 存量记录 ----
+    raw_timing = (getattr(row, "timing_config", "") or "").strip()
+    if raw_timing and timing_of(row).mode != "preset":
         return  # 用户指定的周期不被启动时的系统预设覆盖。
-    # 旧版本用 **UTC** 的小时来计算 next_run_at，与现在的「本地时区」语义不符
-    # （22 点被算成 UTC 22:00 = 北京次日 06:00）。部署新版后，库里那条旧记录
-    # 会把下次执行排到「按新语义看还早得很」的时刻 —— 逻辑修好了却仍然不跑。
-    # 更糟的是它可能已经逾期很久（本次故障就是 18 天）。
-    #
-    # 这里只做「**向前**对齐」：
-    #   * 已经到期（含逾期很久）→ 把 next_run_at 设为现在，立即补跑；
-    #   * 尚未到期但存量时间明显偏晚 → 拉回按新语义算出的计划时刻；
-    #   * 绝不往后推 —— 推迟本来就该执行的保活是危险的。
+    if minutes <= 0 or raw_timing:
+        # 「每天整点」的旧节奏（显式 opt-out 或显式选了 preset）：只做时区自愈。
+        #
+        # 旧版本用 **UTC** 的小时来计算 next_run_at，与现在的「本地时区」语义
+        # 不符（22 点被算成 UTC 22:00 = 北京次日 06:00）。部署新版后，库里那条
+        # 旧记录会把下次执行排到「按新语义看还早得很」的时刻 —— 逻辑修好了却
+        # 仍然不跑。更糟的是它可能已经逾期很久（曾经一次是 18 天）。
+        #
+        # 这里只做「**向前**对齐」：
+        #   * 已经到期（含逾期很久）→ 把 next_run_at 设为现在，立即补跑；
+        #   * 尚未到期但存量时间明显偏晚 → 拉回按新语义算出的计划时刻；
+        #   * 绝不往后推 —— 推迟本来就该执行的保活是危险的。
+        now = datetime.utcnow()
+        want = now if _keepalive_due(row, now) else _next_keepalive_at(now)
+        if row.next_run_at is None or row.next_run_at > want:
+            if row.next_run_at is None or row.next_run_at - want > timedelta(minutes=1):
+                row.next_run_at = want
+                db.commit()
+        return
+
+    # ---- 迁移：空 timing_config 的保活记录 → interval 模式（一次性）----
     now = datetime.utcnow()
-    want = now if _keepalive_due(row, now) else _next_keepalive_at(now)
+    legacy = int(getattr(row, "interval_minutes", 0) or _KEEPALIVE_DAILY_MINUTES)
+    if legacy and legacy != _KEEPALIVE_DAILY_MINUTES:
+        # 用户改过这个数字（例如 #190 里的 120）→ 尊重它，只把模式切过来。
+        minutes = max(_KEEPALIVE_MIN_INTERVAL_MINUTES, int(legacy))
+    row.interval_minutes = minutes
+    row.timing_config = ScheduleTiming(mode="interval").json()
+    # 首次排期从「上次成功执行 + 间隔」推：没跑过的立刻补一轮，已经过了这个点
+    # 也立刻补 —— 但绝不把 next_run_at 往后推。
+    if row.last_run_at is not None:
+        due = row.last_run_at + timedelta(minutes=minutes)
+        want = due if due > now else now + timedelta(minutes=1)
+    else:
+        want = now + timedelta(minutes=1)
     if row.next_run_at is None or row.next_run_at > want:
-        if row.next_run_at is None or row.next_run_at - want > timedelta(minutes=1):
-            row.next_run_at = want
-            db.commit()
+        row.next_run_at = want
+    db.commit()
 
 
 def _local_now() -> datetime:

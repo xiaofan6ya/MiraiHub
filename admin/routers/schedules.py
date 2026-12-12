@@ -377,6 +377,8 @@ def create_schedule(body: ScheduleIn, _: bool = Depends(require_admin), db: Sess
     )
     if body.timing is not None:
         _set_timing(s, body.timing)
+    elif "interval_minutes" in getattr(body, "__fields_set__", set()):
+        _honor_keepalive_interval(s)
     if timing_of(s).mode != "preset":
         s.next_run_at = next_run_at(s, datetime.utcnow())
     db.add(s)
@@ -387,6 +389,29 @@ def create_schedule(body: ScheduleIn, _: bool = Depends(require_admin), db: Sess
 
 def _set_timing(schedule, timing):
     schedule.timing_config = timing.json()
+
+
+def _honor_keepalive_interval(schedule):
+    """保活任务：只改「间隔」时把模式切到 interval（#190）。
+
+    ## 为什么需要这一刀
+
+    `preset` 模式下 `next_run_at()` 对 `keepalive_tokens` 直接
+    `return _next_keepalive_at(now)`（每天一个本地整点），`interval_minutes`
+    完全不参与计算。于是界面上把 1440 改成 120 会得到一个「看起来改了、
+    实际一天一次」的假设置 —— #190 的排查就是从这儿开始的。
+
+    用户在编辑框里改的只有间隔数字（`timing` 为空）时，把这个数字当真：
+    切成 interval 模式，让界面显示 = 实际调度。显式传了 `timing` 的请求
+    不受影响 —— 那是用户自己选的周期，preset 就是「每天整点」。
+
+    其它任务不需要这一刀：`preset` 对它们本来就是「按 interval_minutes 跑」。
+    """
+    if getattr(schedule, "task", "") != "keepalive_tokens":
+        return
+    if timing_of(schedule).mode != "preset":
+        return
+    schedule.timing_config = ScheduleTiming(mode="interval").json()
 
 
 @router.patch("/{sid}")
@@ -403,6 +428,9 @@ def patch_schedule(sid: int, body: SchedulePatch, _: bool = Depends(require_admi
         s.task = body.task
     if body.interval_minutes is not None:
         s.interval_minutes = max(1, body.interval_minutes)
+        # 保活只改间隔：必须真的按间隔跑，否则又是一个假设置（#190）。
+        if body.timing is None:
+            _honor_keepalive_interval(s)
     if body.timing is not None:
         _set_timing(s, body.timing)
     if body.enabled is not None:
