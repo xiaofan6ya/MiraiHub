@@ -30,6 +30,7 @@ from admin.platform.xingchi import platform_gateway as pg
 from admin.platform.xingchi.core.cdp import CDPPage
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import browser as xbrowser
+from admin.platform.xingchi.services import registration_gate as reg_gate
 
 logger = logging.getLogger("admin.platform.xingchi.login_capture")
 
@@ -509,6 +510,8 @@ def capture(job=None, *, email_hint: str = "", account_id: int | None = None,
         raise ValueError("mode 只能是 login 或 register")
     if mode == "register" and account_id is not None:
         raise ValueError("随机注册不接受 account_id")
+    if mode == "register" and not reg_gate.enabled():
+        raise CaptureError("auto_register_disabled", reg_gate.disabled_message())
     if not _LOGIN_LOCK.acquire(blocking=False):
         raise RuntimeError("已有浏览器登录抓取在进行中，请先完成或关闭那个窗口")
     profile = ""

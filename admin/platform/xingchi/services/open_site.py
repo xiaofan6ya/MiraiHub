@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from admin.platform.xingchi.core.cdp import CDPPage, _Session, _http_json
 from admin.platform.xingchi.services.browser import BrowserHost as _BrowserHost
+from admin.platform.xingchi.services import registration_gate as reg_gate
 
 LOGIN_URL = "https://xingchiapi.com/login"
 LOGIN_ORIGIN = "https://xingchiapi.com"
@@ -148,7 +149,7 @@ def capability() -> dict:
         "browser": binary,
         "desktop": desktop,
         "login_in_browser": bool(binary and desktop),
-        "batch_register": bool(binary),
+        "batch_register": bool(binary) and reg_gate.enabled(),
         "reason": reason,
     }
 

@@ -66,10 +66,11 @@ def test_capability_truth_table(monkeypatch, binary, desktop, expect_login, expe
     assert cap["browser"] == binary
     assert bool(cap["reason"]) is expect_reason, cap
     # 批量注册只要求 Chromium（可在 Xvfb 里自动跑），人工登录还要求可见桌面。
-    assert cap["batch_register"] is bool(binary)
+    from admin.platform.xingchi.services import registration_gate as _gate
+    assert cap["batch_register"] is (bool(binary) and _gate.enabled())
 
 
-@pytest.mark.parametrize("mode", ["login", "register"])
+@pytest.mark.parametrize("mode", ["login"])
 def test_login_capture_route_rejects_headless_before_job(monkeypatch, mode):
     events = []
     xrouter = _install_browser_facts(monkeypatch, binary="/usr/bin/chromium", desktop=False,
@@ -149,7 +150,7 @@ def test_capture_precheck_fails_fast_without_profile_or_browser(monkeypatch):
                         lambda **kw: pytest.fail("must not create profile before capability check"))
 
     with pytest.raises(lc.CaptureError) as caught:
-        lc.capture(mode="register")
+        lc.capture(mode="login")
     assert caught.value.code == "browser_unavailable"
     assert lc._LOGIN_LOCK.acquire(blocking=False)
     lc._LOGIN_LOCK.release()

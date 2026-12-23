@@ -49,6 +49,27 @@ def _task_runners() -> dict:
     }
 
 
+def _auto_register_enabled() -> bool:
+    from admin.platform.xingchi.services import registration_gate as _gate
+
+    return _gate.enabled()
+
+
+def _auto_register_disabled_reason() -> str:
+    from admin.platform.xingchi.services import registration_gate as _gate
+
+    return _gate.disabled_message()
+
+
+def _declared_actions() -> list:
+    """控制台可见的加号入口。总闸关闭时不再声明注册类动作，前端入口随之消失。"""
+    actions = ["browser-login", "random-register", "batch-register",
+               "checkin", "refresh-quota", "import", "export"]
+    if not _auto_register_enabled():
+        actions = [a for a in actions if a not in ("batch-register", "random-register")]
+    return actions
+
+
 def install() -> None:
     """登记 PlatformSpec（幂等）。"""
     from admin.platform import registry as _registry
@@ -86,14 +107,15 @@ def install() -> None:
               "账号按轮次用量轮换，到线自动换下一个号",
         extra={
             "task_runners": list(_task_runners().keys()),
-            # 交互式浏览器登录 / 单次随机注册 / 批量注册（程序化建号）
-            "actions": ["browser-login", "random-register", "batch-register",
-                        "checkin", "refresh-quota", "import", "export"],
-            # 登录类入口（browser-login / random-register）是否可用，运行时按
-            # 服务端能力覆盖；见 platform/router.py 的 login_capability 注入。
+            # 自动注册总闸（services/registration_gate.py，默认关）：站点注册已要求
+            # 邮箱验证码，random-register / batch-register 不再声明，前端入口整体消失；
+            # 人工登录（browser-login）与导入凭据照旧。登录类入口是否可用仍按
+            # 服务端能力覆盖，见 platform/router.py 的 login_capability 注入。
+            "actions": _declared_actions(),
             "quota_unit": "round",
             "quota_unit_label": "轮次",
-            "batch_register": True,
+            "batch_register": _auto_register_enabled(),
+            "auto_register_reason": _auto_register_disabled_reason(),
         },
     ))
     logger.debug("星驰公益站平台已登记：%s", PLATFORM)
