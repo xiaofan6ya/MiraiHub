@@ -19,19 +19,37 @@
 .\build.bat --jdk C:\Tools\jdk-17 --sdk C:\Tools\android-sdk --gradle C:\Tools\gradle-8.11.1\bin\gradle.bat
 ```
 
-版本唯一来源是 `desktop/version.json`（当前 `1.0.0`），更新源为 [新仓库](https://github.com/xiaofan6ya/MiraiHub)。需要修改版本时使用 `--version X.Y.Z`，三个部分必须为数字，次版本号和修订号小于 1000。构建不会自动拉取、提交、推送或发布。
+版本唯一来源是 `desktop/version.json`（以文件为准，当前 `1.8.0`），更新源为 [新仓库](https://github.com/xiaofan6ya/MiraiHub)。需要修改版本时使用 `--version X.Y.Z`，三个部分必须为数字，次版本号和修订号小于 1000。构建不会自动拉取、提交、推送或发布。
 
 ## 产物
 
 - Windows：`dist/` 下的 `*-windows-x64.exe` 与对应 `.exe.sha256`。
-- macOS：`dist/` 下的 `*-macos-arm64.zip` / `*-macos-x64.zip`（内含 `.app`）
-  与对应 `.zip.sha256`。在 macOS 上执行
+- macOS：`dist/` 下的 `*-macos-arm64.dmg` / `*-macos-x64.dmg`（挂载后是
+  `MiraiHub.app` 加一个 `/Applications` 软链，拖进去即安装）与对应
+  `.dmg.sha256`；同一目录还有 `*-macos-<arch>.zip`（内含 `.app`）供桌面端
+  自更新匹配，附 `.zip.sha256`。在 macOS 上执行
   `python scripts/build_desktop.py`，图标由 `sips` / `iconutil` 从
-  `desktop/assets/app.svg` 生成，不需要额外工具。
+  `desktop/assets/app.svg` 生成，镜像用系统自带 `hdiutil`，不需要额外工具。
 - Android：`dist/android/` 下的 `*-android-arm64.apk` 与对应 `.apk.sha256`。
 - 完整日志：`build/package-logs/`；两端成功后生成 `dist/build-版本号.json`。
 
 安装包前缀统一为 `miraihub`，产品界面和版本资源使用同一名称。
+
+## CI 打包
+
+`.github/workflows/desktop-release.yml` 让 GitHub Actions 按平台各出一份：
+
+- `miraihub-windows-x64`：`*-windows-x64.exe` + `.exe.sha256`（`windows-latest`）
+- `miraihub-macos-arm64`：`*-macos-arm64.dmg` + `*-macos-arm64.zip` 及各自 `.sha256`（`macos-15`，Apple Silicon）
+- `miraihub-macos-x64`：`*-macos-x64.dmg` + `*-macos-x64.zip` 及各自 `.sha256`（`macos-15-intel`）
+
+macOS 产物架构由 runner 决定（`build_desktop.py` 按 `platform.machine()` 命名），所以任务里会先断言
+runner 架构与矩阵一致，再断言 `.app` 内主可执行文件是该架构，挂载 dmg 确认里面有 `MiraiHub.app` 与
+`Applications` 软链，并用 `shasum -c` 复核随包发布的校验文件。
+
+`workflow_dispatch` 只上传 artifact；推 `v*` 标签时会先校验标签与 `desktop/version.json` 一致，
+再把三份产物挂到同名 Release。桌面端 `desktop/updates.py` 按
+`miraihub-<版本>-<平台>.<后缀>` 匹配资产，缺哪个平台的文件，该平台就不会出现在更新里。
 
 Android 签名保存在 `android-signing/`（`release.jks` + `signing.json`）。迁移构建机时备份并恢复这两个文件，不得提交到仓库或随安装包公开。证书指纹登记在 `android/expected-signing-cert.txt`（公钥指纹，可提交）。
 

@@ -1,8 +1,12 @@
 """Reproducible desktop packaging; never includes .env, logs or account data.
 
 Windows 产出单文件 `miraihub-<版本>-windows-x64.exe`（附加 `.sha256`）；
-macOS 产出 `miraihub-<版本>-macos-<arch>.zip`，里面是一个 `.app` 目录包
-（同样附加 `.sha256`）。
+macOS 产出两份，都附加 `.sha256`：
+
+* `miraihub-<版本>-macos-<arch>.dmg` —— 给别人装用的镜像，挂载后是
+  `MiraiHub.app` 加一个指向 `/Applications` 的软链，拖进去即安装；
+* `miraihub-<版本>-macos-<arch>.zip` —— 里面是 `.app` 目录包，供
+  `desktop/updates.py` 自更新按资产名匹配下载。
 
 两个平台共用同一份 `desktop/miraihub.spec`，图标在打包前由这里生成：
 
@@ -95,6 +99,37 @@ def _hash(path: Path) -> None:
         f"{digest}  {path.name}\n", encoding="ascii")
 
 
+def _build_dmg(app: Path, version: str, arch: str, destination: Path, work: Path) -> Path:
+    """把 `.app` 包成可直接安装的 dmg（`hdiutil` 是 macOS 自带的）。
+
+    镜像里放 `MiraiHub.app` 和指向 `/Applications` 的软链，用户打开 dmg 把图标
+    拖过去就装好了。`ditto` 负责复制，保住可执行位与包内符号链接；复制后重新
+    校验签名，签名不完整时用 ad-hoc 重签一次，避免挂载后报「应用已损坏」。
+    """
+    staging = work / "dmg" / f"miraihub-{version}-macos-{arch}"
+    shutil.rmtree(staging.parent, ignore_errors=True)
+    staging.mkdir(parents=True)
+    bundle = staging / "MiraiHub.app"
+    subprocess.run(["ditto", str(app), str(bundle)], check=True)
+    (staging / "Applications").symlink_to("/Applications")
+
+    verify = ["codesign", "--verify", "--deep", "--strict", str(bundle)]
+    if subprocess.run(verify, capture_output=True).returncode != 0:
+        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(bundle)],
+                       check=True, capture_output=True)
+        subprocess.run(verify, check=True, capture_output=True)
+
+    dmg = destination / f"miraihub-{version}-macos-{arch}.dmg"
+    if dmg.exists():
+        dmg.unlink()
+    subprocess.run(["hdiutil", "create", "-volname", f"MiraiHub {version}",
+                    "-srcfolder", str(staging), "-ov", "-format", "UDZO",
+                    "-quiet", str(dmg)], check=True)
+    subprocess.run(["hdiutil", "verify", "-quiet", str(dmg)], check=True)
+    shutil.rmtree(staging.parent, ignore_errors=True)
+    return dmg
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist-dir", default="dist", help="Output folder; useful while an older client is running")
@@ -147,6 +182,9 @@ def main():
         app = destination / f"miraihub-{version}-macos-{arch}.app"
         if not app.is_dir():
             raise SystemExit(f"PyInstaller did not produce {app}")
+        dmg = _build_dmg(app, version, arch, destination, work)
+        _hash(dmg)
+        print(f"Built {dmg} ({dmg.stat().st_size / 1048576:.1f} MB)")
         archive = destination / f"miraihub-{version}-macos-{arch}.zip"
         if archive.exists():
             archive.unlink()
