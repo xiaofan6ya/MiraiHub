@@ -13,9 +13,11 @@ Node.js 22.14.0 第一次在后台自动准备：依次尝试 npmmirror、华为
 支持 macOS 12 及以上（Apple Silicon 与 Intel 各一个包）。双击 `.app` 即可运行，
 不需要安装 Python、pip、MySQL 或 Redis。
 
-- **产物**：`miraihub-<版本>-macos-arm64.zip` / `-macos-x64.zip`，解压后把
-  `MiraiHub.app` 拖进「应用程序」。zip 里带可执行权限与包结构（用 `ditto`
-  打的包，普通 zip 解压后双击会提示「应用已损坏」）。
+- **产物**：给人装的是 `miraihub-<版本>-macos-arm64.dmg` / `-macos-x64.dmg` ——
+  双击挂载，把 `MiraiHub.app` 拖进「应用程序」。同目录的
+  `-macos-arm64.zip` / `-macos-x64.zip` 是 `desktop/updates.py` 自更新用的包
+  （里面带可执行权限与包结构，用 `ditto` 打；拿普通 zip 工具压出来的 app 双击
+  会提示「应用已损坏」），不是给人手动解压的。dmg 与 zip 各带 `.sha256`。
 - **数据目录**：`~/Library/Application Support/MiraiHub`（可用
   `WORKBUDDY_DESKTOP_DATA` 覆盖）。里面的 `config.json`、`runtime/`、
   `logs/`、`webview/` 与 Windows 版同名同义。
@@ -79,7 +81,11 @@ python -m venv .desktop-build
 
 版本唯一来源：`desktop/version.json`，图标源：`desktop/assets/app.svg`。构建脚本由 SVG 生成七种尺寸 ICO，写入 EXE 图标及文件版本信息，不携带 SVG 转换工具。
 
-`.github/workflows/desktop-release.yml` 仅支持手动构建 Windows 产物。正式发布需先部署验证，再构建 EXE/APK 并完成产物冒烟，随后写公告、提交源码并推送裸版本标签（例如 `1.14.0`），最后上传两个包及各自的 SHA256。1.13.0 及更早版本需手动安装新版一次。
+`.github/workflows/desktop-release.yml` 已是三平台流水线：`workflow_dispatch` 只产 artifact、不碰 Release；推 `v*` 标签（tag 必须等于 `v` + `desktop/version.json` 里的 version）时 Windows x64 与 macOS arm64/x64 各出一份产物，再由 release job 挂到**同名 draft Release**。
+
+发布口径固定为「推 tag → CI 建 draft 并上传 exe/dmg/zip 与各自 SHA256 → 人工往这个 draft 补 Android APK 和公告 → 点 Publish」：CI **只建 draft、永不 publish**，也不改公告内容，所以人工写公告永远不跟 CI 抢；上传只覆盖同名资产，APK 这类不进 `dist/*` 的手工资产不会被碰到。任一平台构建失败时，已成功的资产照样先挂上 draft，release job 用资产清单把缺项报红——补齐后重跑这一个 job 即可。1.13.0 及更早版本需手动安装新版一次。
+
+`macos-15-intel` 是最后一个公开 x86_64 runner（保留到 2027 年秋），退役时要么摘掉该矩阵项、要么改成 universal2 交叉构建。
 
 可验证真实 PyWebView 窗口、自动进入后台与版本入口，执行后自动退出：
 
