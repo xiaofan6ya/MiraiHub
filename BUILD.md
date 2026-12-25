@@ -47,9 +47,20 @@ macOS 产物架构由 runner 决定（`build_desktop.py` 按 `platform.machine()
 runner 架构与矩阵一致，再断言 `.app` 内主可执行文件是该架构，挂载 dmg 确认里面有 `MiraiHub.app` 与
 `Applications` 软链，并用 `shasum -c` 复核随包发布的校验文件。
 
-`workflow_dispatch` 只上传 artifact；推 `v*` 标签时会先校验标签与 `desktop/version.json` 一致，
-再把三份产物挂到同名 Release。桌面端 `desktop/updates.py` 按
-`miraihub-<版本>-<平台>.<后缀>` 匹配资产，缺哪个平台的文件，该平台就不会出现在更新里。
+`workflow_dispatch` 只上传 artifact、不碰 Release；推 `v*` 标签时会先校验标签与
+`desktop/version.json` 一致，再把产物挂到**同名 draft Release**。桌面端
+`desktop/updates.py` 按 `miraihub-<版本>-<平台>.<后缀>` 匹配资产，缺哪个平台的文件，
+该平台就不会出现在更新里 —— 所以 release job 最后会断言 `windows-x64.exe`、
+`macos-arm64.dmg`、`macos-x64.dmg` 三件齐不齐，缺件写进 job summary 并失败。
+
+Release 的建与发分开：
+
+- **CI 只建 draft，永不 publish**（`draft=true`）。发现同名 Release 已不是 draft 时直接失败，
+  不会去改已经发布出去的公告。
+- 上传只删除并替换**同名资产**，APK 这类不进 `dist/*` 的手工资产不受影响。
+- 任一条腿构建失败时 release job 仍然执行（`!cancelled()`），先把成功的资产挂上 draft；
+  人工补齐后重跑这一个 job 即可，不必重打整个矩阵。
+- 固定顺序：推 tag → CI 建 draft 并上传 → 人工补 Android APK 与公告 → 点 Publish。
 
 Android 签名保存在 `android-signing/`（`release.jks` + `signing.json`）。迁移构建机时备份并恢复这两个文件，不得提交到仓库或随安装包公开。证书指纹登记在 `android/expected-signing-cert.txt`（公钥指纹，可提交）。
 

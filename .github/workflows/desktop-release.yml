@@ -109,9 +109,20 @@ jobs:
             dist/*.zip.sha256
 
   release:
-    # 只在推 v* 标签时把三份产物挂到 Release，桌面端 updates.py 按
+    # 只在推 v* 标签时把产物挂到 Release，桌面端 updates.py 按
     # miraihub-<版本>-<平台>.<后缀> 匹配资产；手动触发只留 artifact，不发 Release。
-    if: startsWith(github.ref, 'refs/tags/')
+    #
+    # 三条口径（改动前先读完）：
+    #
+    # 1. **只建 draft，永不 publish。** 公告和 Android APK 一直是人工补的，CI 抢先
+    #    把 Release 发布出去，人工就只能去改一条已发布的公告，"谁建的 Release"
+    #    也跟着糊了。发布动作只留给人：draft 里补完 APK 与公告，点 Publish。
+    # 2. **`!cancelled()` 而不是默认的「needs 全绿才跑」。** 三条腿里任何一条挂了，
+    #    已经构建成功的资产照样先挂到 draft，最后用资产清单把缺项报红 —— 人工补
+    #    完重跑这个 job 即可，不必重打整个矩阵。
+    # 3. **只覆盖同名资产。** 先逐个删同名旧资产再上传（等价 `--clobber`，但不碰
+    #    其它资产），APK 这类不进 `dist/*` 的手工资产因此永远安全。
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
     needs:
       - windows-x64
       - macos
@@ -123,12 +134,66 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Attach packages to the release
+      - name: Ensure draft release exists
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" >/dev/null 2>&1; then
+            echo "Release 已存在（draft 或已发布）：$TAG"
+            exit 0
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$TAG" -f name="$TAG" \
+            -F draft=true -F generate_release_notes=true \
+            --jq '"已建 draft: \(.tag_name) id=\(.id)"'
+      - name: Upload packages into the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           ls -l dist
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+          test "$(jq -r .draft <<<"$release")" = "true" \
+            || { echo "::error::$TAG 已不是 draft 状态，CI 不改写已发布的 Release"; exit 1; }
+          rid=$(jq -r .id <<<"$release")
+          for file in dist/*; do
+            name=$(basename "$file")
+            for asset_id in $(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' <<<"$release"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+              echo "覆盖旧资产：$name (id=$asset_id)"
+            done
+            gh api -X POST \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$name" \
+              -H "Content-Type: application/octet-stream" --input "$file" >/dev/null
+            echo "已上传：$name"
+          done
+      - name: Assert every platform asset landed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name' | sort > actual.txt
+          cat actual.txt
+          missing=""
+          for suffix in '-windows-x64.exe' '-macos-arm64.dmg' '-macos-x64.dmg'; do
+            grep -q -- "$suffix" actual.txt || missing="$missing *$suffix"
+          done
+          if [ -n "$missing" ]; then
+            {
+              echo "### $TAG 的 draft 产物不齐"
+              echo
+              echo "缺：\`$missing\`"
+              echo
+              echo '```'
+              cat actual.txt
+              echo '```'
+              echo "补齐后重跑本 job 即可，不必重打整个矩阵。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::缺少产物：$missing"
+            exit 1
+          fi
+          echo "三平台产物齐全，draft 保持未发布，等人工补 APK 与公告。" >> "$GITHUB_STEP_SUMMARY"
