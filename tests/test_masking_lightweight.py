@@ -252,6 +252,7 @@ class TestRestorerMemory:
     def test_held_buffer_is_bounded(self):
         """扣住的尾部必须有上限，否则一个恶意的未闭合 ``{`` 能攒住整条流。"""
         table = PlaceholderSource()
+        table.placeholder("API_KEY", "sk-x")      # 非空表才会走 hold 逻辑
         restorer = Restorer(table)
         restorer.feed("{")
         total_released = 0
@@ -263,7 +264,93 @@ class TestRestorerMemory:
 
     def test_flush_clears_buffer(self):
         table = PlaceholderSource()
+        table.placeholder("API_KEY", "sk-x")
         restorer = Restorer(table)
         restorer.feed("{{API")
         restorer.flush()
         assert restorer._held == ""
+
+
+# ---------------------------------------------------------------------------
+# 空表必须完全旁路（作者 review 指出的阻塞项）
+# ---------------------------------------------------------------------------
+
+class TestEmptyTableBypass:
+    """值表为空时不可能有占位符可还原，**一个字节都不该扣住**。
+
+    这里是曾经的真回归：``Restorer`` 无条件做 hold 判定，导致任何以 ``{``
+    开头、整段短于 ``_HOLD_MAX`` 的输出在流式模式下被缓冲到流结束。
+    JSON、代码块、结构化输出全中 —— 最终字节一致，但**流式节奏变了**，
+    客户端从「逐 token 出字」变成「等到最后一次性拿到」。
+    """
+
+    CHUNKS = ['{"name": ', '"mirai"', ', "ok": ', "true", "}"]
+
+    def test_empty_table_streams_every_chunk_immediately(self):
+        """作者的复现场景：5 个增量的 JSON 流，每块都必须立刻出去。"""
+        restorer = Restorer(PlaceholderSource())
+        emitted = []
+        for chunk in self.CHUNKS:
+            emitted.append(restorer.feed(chunk))
+        # 每一块都要原样、立刻返回 —— 而不是空字符串
+        assert emitted == self.CHUNKS, f"被扣住了: {emitted}"
+        assert restorer.flush() == ""
+
+    def test_short_json_not_buffered(self):
+        for payload in ('{"a": 1}',
+                        '{"name": "x", "ok": true}',
+                        '{"nested": {"deep": [1, 2, 3]}}'):
+            restorer = Restorer(PlaceholderSource())
+            assert restorer.feed(payload) == payload, payload
+
+    def test_code_block_not_buffered(self):
+        chunk = "def f():\n    return {'a': 1}\n"
+        restorer = Restorer(PlaceholderSource())
+        assert restorer.feed(chunk) == chunk
+
+    def test_flush_does_not_restore_scan_when_empty(self):
+        # 表为空时 flush 也不该跑还原正则
+        restorer = Restorer(PlaceholderSource())
+        assert restorer.flush() == ""
+
+    def test_table_emptied_mid_stream_releases_buffer(self):
+        """流中途表被清空（TTL 全过期）时，扣住的东西不能丢。"""
+        table = PlaceholderSource()
+        table.placeholder("API_KEY", "sk-x")
+        restorer = Restorer(table)
+        head = restorer.feed('{"na')    # 非空表：尾部可能被扣住
+        table.clear()                   # 表空了
+        tail = restorer.feed('me": 1}')
+        # 拼起来必须完整，不能丢字节
+        assert head + tail == '{"name": 1}'
+
+    def test_enabled_with_values_still_holds(self):
+        """反向验证：表非空时 hold 逻辑必须**仍然生效**。
+
+        否则上面那些「不扣住」的用例可能只是因为 hold 被彻底删掉了。
+        """
+        table = PlaceholderSource()
+        ph = table.placeholder("API_KEY", "sk-real-secret")
+        restorer = Restorer(table)
+        # 占位符被切开：前半截必须扣住，不能立刻发出去
+        first = restorer.feed("key=" + ph[:6])
+        assert first == "key=", f"应该只放行前缀，实际 {first!r}"
+        rest = restorer.feed(ph[6:] + " done")
+        assert rest == "sk-real-secret done"
+
+    def test_wiring_bypasses_when_mask_disabled(self, monkeypatch):
+        """``_restoring`` 在 MASK_ENABLED=0 时逐块透传（端到端）。"""
+        import asyncio
+
+        from admin.routers import proxy
+
+        monkeypatch.setattr(proxy._masking, "current_config",
+                            lambda: {"enabled": False})
+
+        async def run():
+            async def source():
+                for chunk in self.CHUNKS:
+                    yield chunk
+            return [c async for c in proxy._restoring(source())]
+
+        assert asyncio.run(run()) == self.CHUNKS

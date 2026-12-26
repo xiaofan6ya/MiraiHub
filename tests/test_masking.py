@@ -81,26 +81,63 @@ class TestValueTable:
         assert len(small) <= 4
 
     def test_ttl_expiry(self, monkeypatch):
+        """TTL 过期：**相对**推进时钟，不假设宿主机 uptime。
+
+        曾经写成把时钟固定成 ``10_000 + 11`` 秒 —— 在开机不到 2.8 小时的
+        机器上能过，在 uptime 更长的机器上假时钟反而比真实值小，
+        ``now - seen`` 变成负数，过期判定永远不成立。现在从真实值出发推进。
+
+        推进量取 ``TTL + 5`` 而不是严格 ``TTL + 1``：判定是 ``age > ttl``，
+        用 ``TTL + 1`` 会落在边界上（``11 > 10`` 成立但语义上是「刚好过期」
+        的临界点，一旦实现改成 ``>=`` 或时钟有细微偏差就会翻转）。留 5 秒
+        余量让用例只验证「明确过期」这一件事。
+        """
         table = PlaceholderSource(max_entries=100, ttl_seconds=10)
+        base = masking.time.monotonic()
+        monkeypatch.setattr(masking.time, "monotonic", lambda: base + 1)
         ph = table.placeholder("API_KEY", "v")
-        # 把时钟推到 TTL 之后
-        monkeypatch.setattr(masking.time, "monotonic",
-                            lambda: 10_000.0 + 11)
+        # 推进到明确超过 TTL
+        monkeypatch.setattr(masking.time, "monotonic", lambda: base + 1 + 15)
         table.placeholder("EMAIL", "other")   # 触发一次清理
         assert table.value_of(ph) is None
 
+    def test_ttl_keeps_fresh_value(self, monkeypatch):
+        """反向：TTL 内不该被清掉（防止「清理过于激进」的反向回归）。"""
+        table = PlaceholderSource(max_entries=100, ttl_seconds=10)
+        base = masking.time.monotonic()
+        monkeypatch.setattr(masking.time, "monotonic", lambda: base + 1)
+        ph = table.placeholder("API_KEY", "v")
+        monkeypatch.setattr(masking.time, "monotonic", lambda: base + 1 + 2)
+        table.placeholder("EMAIL", "other")
+        assert table.value_of(ph) == "v"
+
     def test_lookup_refreshes_recency(self):
-        # 容量 3 的表里，keep 是最旧的；命中一次把它顶到最新，
-        # 之后再插一项，被淘汰的应该是别人而不是 keep。
+        """命中即刻续期，之后再插新值被淘汰的应该是别人。
+
+        **不依赖时钟分辨率**：续期靠 ``value_of`` 里的单调序号，而不是
+        「时间戳更大」。Windows 的 monotonic 分辨率约 15.6ms，四次操作可能
+        拿到同一个时间戳 —— 只用时间戳排序时会淘汰掉刚续期的那条。
+        """
         table = PlaceholderSource(max_entries=3, ttl_seconds=10_000)
         keep = table.placeholder("API_KEY", "keep-me")
         a = table.placeholder("API_KEY", "a")
-        b = table.placeholder("API_KEY", "b")
-        table.value_of(keep)                    # 续期
-        table.placeholder("API_KEY", "new")     # 触发淘汰
+        table.placeholder("API_KEY", "b")
+        table.value_of(keep)                    # 续期（序号 +1）
+        table.placeholder("API_KEY", "new")     # 触发淘汰：应淘汰 a
         assert table.value_of(keep) == "keep-me"
-        # a 才是现在最旧的
         assert table.value_of(a) is None
+
+    def test_lru_order_survives_coarse_clock(self, monkeypatch):
+        """时钟完全冻结时 LRU 仍要正确 —— 序号是唯一顺序来源。"""
+        table = PlaceholderSource(max_entries=3, ttl_seconds=10_000)
+        monkeypatch.setattr(masking.time, "monotonic", lambda: 5_000.0)
+        first = table.placeholder("API_KEY", "first")
+        second = table.placeholder("API_KEY", "second")
+        table.placeholder("API_KEY", "third")
+        table.value_of(first)                   # 续期：first 变成最新
+        table.placeholder("API_KEY", "fourth")  # 淘汰：应是 second
+        assert table.value_of(first) == "first"
+        assert table.value_of(second) is None
 
     def test_just_written_value_is_never_evicted(self):
         # 「刚遮罩完就查不到原值」= 响应侧把它当未知占位符留给客户端
@@ -338,6 +375,9 @@ class TestRestorer:
         assert restorer.flush() == ""
 
     def test_flush_emits_held_tail(self, src):
+        # hold 只在「表里有值」时才有意义：空表会完全旁路（见
+        # test_masking_lightweight 的 TestEmptyTableBypass）
+        src.placeholder("API_KEY", "sk-x")
         restorer = Restorer(src)
         sent = restorer.feed("text {{")           # 不完整的开头，尾部必须扣住
         assert sent == "text "                    # 普通正文不该被一起扣住
@@ -345,6 +385,7 @@ class TestRestorer:
 
     def test_held_tail_rejoins_without_loss(self, src):
         # 分两次拿到的文本拼起来必须与原文逐字节相同
+        src.placeholder("API_KEY", "sk-x")
         restorer = Restorer(src)
         out = restorer.feed("text {{")
         out += restorer.flush()

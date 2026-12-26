@@ -95,8 +95,16 @@ class PlaceholderSource:
         self._max = max(1, int(max_entries))
         self._max_bytes = max(1024, int(max_bytes))
         self._ttl = float(ttl_seconds)
-        #: 占位符 → (原文, 最后访问时刻)
-        self._values: dict[str, tuple[str, float]] = {}
+        #: 占位符 → (原文, 最后访问时刻, 访问序号)
+        #:
+        #: 为什么需要**序号**而不只是时刻：``time.monotonic()`` 在 Windows
+        #: 上分辨率约 15.6ms，同一毫秒内的多次访问会拿到相同时间戳。淘汰时
+        #: 按时刻排序遇到平局只能靠 dict 插入顺序兜底，于是「刚续期的那条」
+        #: 可能被挑中淘汰 —— 表现为「命中即续期」在粗时钟机器上不生效。
+        #: 序号是单调递增的整数，作为二级键给出确定的顺序。
+        self._values: dict[str, tuple[str, float, int]] = {}
+        #: 单调递增的访问序号（只在持锁时自增，不回绕）。
+        self._seq = 0
         #: 当前所有原文的字节数（只记 ``len(value)``，不含占位符与元组开销：
         #: 那些是固定小额，真正会失控的是值本身）。
         self._bytes = 0
@@ -104,6 +112,16 @@ class PlaceholderSource:
         #: 上次清理的时刻。TTL 清理不能只在「插入且超量」时做 ——
         #: 表一直没满但值全部过期时，那些值会一直留着。
         self._last_sweep = 0.0
+        #: 清理间隔。**必须明显小于 TTL**：曾经直接拿 TTL 当间隔，于是
+        #: 「刚好过期那一刻插入新值」时 ``now - _last_sweep > ttl`` 不成立，
+        #: 清理被跳过，过期值多留一整个周期。取 TTL/8 让过期值在 1/8 个
+        #: 周期内被收走，同时保持每 8 次插入最多扫一遍表的开销。
+        self._sweep_every = max(0.5, self._ttl / 8.0)
+
+    def _touch(self) -> int:
+        """取下一个访问序号。调用方持锁。"""
+        self._seq += 1
+        return self._seq
 
     # -- 哈希 ---------------------------------------------------------------
     def token(self, kind: str, value: str) -> str:
@@ -123,11 +141,11 @@ class PlaceholderSource:
             previous = self._values.get(ph)
             if previous is not None:
                 # 同值重复出现：只续期，不重复计字节
-                self._values[ph] = (previous[0], now)
+                self._values[ph] = (previous[0], now, self._touch())
                 return ph
-            self._values[ph] = (value, now)
+            self._values[ph] = (value, now, self._touch())
             self._bytes += len(value)
-            expired_due = now - self._last_sweep > self._ttl
+            expired_due = now - self._last_sweep >= self._sweep_every
             if (len(self._values) > self._max or self._bytes > self._max_bytes
                     or expired_due):
                 self._evict(now, keep=ph)
@@ -139,8 +157,12 @@ class PlaceholderSource:
 
         ``keep`` 是刚写入的键：**永不淘汰它** —— 它正被本次请求使用，
         淘汰掉等于「刚遮罩完就查不到原值」，响应侧会把它当未知占位符留下。
+
+        「最久未访问」按 ``(时刻, 序号)`` 排序：时刻决定跨窗口的顺序，序号
+        决定同一时刻内的顺序。只用时刻在粗分辨率时钟上会平局（见 ``_seq``
+        的说明），平局时按 dict 顺序取会淘汰错的那条。
         """
-        expired = [k for k, (_, seen) in self._values.items()
+        expired = [k for k, (_, seen, _seq) in self._values.items()
                    if now - seen > self._ttl and k != keep]
         for key in expired:
             self._drop(key)
@@ -148,7 +170,10 @@ class PlaceholderSource:
             candidates = {k: v for k, v in self._values.items() if k != keep}
             if not candidates:
                 break
-            oldest = min(candidates.items(), key=lambda kv: kv[1][1])[0]
+            # 二级键 (时刻, 序号)：时刻决定跨窗口顺序，序号解决同时刻平局。
+            # 只用时刻在 15.6ms 分辨率的时钟上会淘汰掉刚续期的那条。
+            oldest = min(candidates.items(),
+                         key=lambda kv: (kv[1][1], kv[1][2]))[0]
             self._drop(oldest)
 
     def _drop(self, key: str) -> None:
@@ -168,9 +193,10 @@ class PlaceholderSource:
             found = self._values.get(placeholder)
             if found is None:
                 return None
-            value, _ = found
+            value = found[0]
             # 命中即续期：正在进行的会话不该因为「太久没被问到」而被清掉。
-            self._values[placeholder] = (value, time.monotonic())
+            # 时间戳 + 序号一起更新，粗分辨率时钟下也保持确定的 LRU 顺序。
+            self._values[placeholder] = (value, time.monotonic(), self._touch())
             return value
 
     def clear(self) -> None:
@@ -452,11 +478,26 @@ def restore_json(node, source: PlaceholderSource):
 class Restorer:
     """流式还原器：处理「占位符被切在两个 chunk 之间」。
 
-    ``feed`` 返回 (可安全发出的文本, 已扣住的尾部)。``flush`` 在流结束时把
-    扣住的尾部吐净 —— 不 flush 会让流最后几个字符永远发不出去。
+    ``feed`` 返回可安全发出的文本，``flush`` 在流结束时吐净扣住的尾部 ——
+    不 flush 会让流最后几个字符永远发不出去。
 
     扣住的条件只有一条：**尾部可能是占位符的开头**。判不出来就发出去，
     宁可偶尔漏还原也不能把正常正文卡在缓冲区里。
+
+    ## 空表必须完全旁路（不扣、不扫）
+
+    值表为空时（刚启动 / 遮罩未启用 / TTL 全过期）不可能有任何占位符可以
+    还原，所以**一个字节都不该扣住**。曾经这里无条件做 hold 判定，结果是：
+    任何以 ``{`` 开头、整段短于 ``_HOLD_MAX`` 的输出在流式模式下会被一直
+    缓冲到流结束 —— JSON、代码块、结构化输出全中，客户端从「逐 token 出字」
+    变成「等到最后一次性拿到」。最终字节一致，但**流式节奏被改掉了**。
+
+    ``flush`` 时也会检查一次表是否仍为空：整条流期间没有值进出的话，
+    扣住的东西原样返回，不做正则扫描。
+
+    ``auto_bypass``：给 ``_restoring`` 这种「随时可能被打开」的场景用。
+    它会跟着值表变化实时切换，所以打开遮罩后写入第一个值的那一刻就自动
+    恢复 hold-back 语义，不需要重建 Restorer。
     """
 
     def __init__(self, source: PlaceholderSource):
@@ -464,6 +505,14 @@ class Restorer:
         self._held = ""
 
     def feed(self, chunk: str) -> str:
+        # 空表 = 不可能有占位符 = 完全旁路。这条必须在最前面：
+        # 它会命中「遮罩未启用」这条最高频的路径。
+        if not len(self._source):
+            if not self._held:
+                return chunk
+            # 之前扣住了东西（表在流中途被清空），把它们原样接上
+            text, self._held = self._held + chunk, ""
+            return text
         if not chunk and not self._held:
             return ""
         text = self._held + chunk
@@ -473,7 +522,7 @@ class Restorer:
             self._held = text[cut:]
             text = text[:cut]
         # cut == len(text) 表示「整段都可以发」：held 保持空，text 不动。
-        # （写反过一次：原来这里走 else 把整段扣住，导致流末尾少一截 —— 
+        # （写反过一次：原来这里走 else 把整段扣住，导致流末尾少一截 ——
         #  占位符跨块时尤其明显，客户端要等 flush 才拿到。）
         return self._restore_safe(text) if text else ""
 
@@ -486,7 +535,12 @@ class Restorer:
         客户端 —— 看起来就像「占位符漏还原」。
         """
         held, self._held = self._held, ""
-        return self._restore_safe(held) if held else ""
+        if not held:
+            return ""
+        # 空表时不做还原扫描，原样返回（省一次正则，行为也与「无占位符」一致）
+        if not len(self._source):
+            return held
+        return self._restore_safe(held)
 
     def _restore_safe(self, text: str) -> str:
         return restore_text(text, self._source)
