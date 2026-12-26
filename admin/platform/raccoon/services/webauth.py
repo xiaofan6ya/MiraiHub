@@ -220,83 +220,146 @@ def poll(db, auth_id: str) -> dict:
         return _public(_sessions.get(auth_id, {"status": "pending"}))
 
     status = str((data or {}).get("status") or "pending")
-    with _lock:
-        sess = _sessions.get(auth_id)
-        if sess is None:
-            return {"status": "expired", "done": False}
-        if status == "success":
-            token = str(data.get("access_token") or "")
-            if token:
-                # ⚠️ 入库前必须**先验证**。
-                #
-                # 实测（2026-11-04）：扫码拿到的 IAM 会话对业务接口一律返回
-                # `200901 iam_confirm_required`（目录 / 积分 / 权益全一样），
-                # 而客户端 auth.json 里那张票是好的。直接入库的后果是
-                # **把能用的凭证覆盖成不能用的**：账号还在，但刷新余额报错、
-                # 对话 502，用户只会看到「授权成功了却什么都用不了」。
-                #
-                # 这里用最便宜的目录接口探一次；收到 200901 时**照官方客户端
-                # 的做法补一次 `iam/confirm` 再重试**（此前直接放弃入库，
-                # 用户只能改走客户端扫描/导入）。
-                from admin.platform.raccoon.core import client as raccoon_client
 
-                models: list | None = None
-                confirm_failed = False
-                first_error: Exception | None = None
+    # ⚠️ 先只做「读 + 状态机判定」，把网络与 DB 全部放到锁**外**。
+    #
+    # 旧实现从 `with _lock:` 一路包住 confirm / fetch_models / import_record
+    # / db.commit —— 那些都是网络往返（confirm 一次 + 目录一次，最坏再重试
+    # 一次）加上一次 SQLite 提交。后果：
+    #
+    #   * 多个授权会话（用户点了重开、或同时开两个平台）会**互相串行**，
+    #     后到的那个必须等前一个把上游往返全跑完；
+    #   * 更糟的是 `cancel` / `begin` 也要拿这把锁 —— 于是「用户在等扫码结果」
+    #     期间，界面上点「取消/重开」会一直转圈，看起来就是「卡住不动」。
+    #
+    # 所以这里改成：锁内只拿 token 与标记「正在办理」，所有 IO 在锁外做，
+    # 结果再回锁内一次性写入。
+    token = ""
+    if status == "success":
+        token = str(data.get("access_token") or "")
+        with _lock:
+            sess = _sessions.get(auth_id)
+            if sess is None:
+                return {"status": "expired", "done": False}
+            # 并发轮询去重：已有一次接力在跑时，直接返回当前状态，
+            # 不让两次 poll 同时去 confirm/入库（那会重复建号 + 打上游）。
+            if sess.get("relaying"):
+                return _public(sess)
+            sess["relaying"] = True
+    else:
+        with _lock:
+            sess = _sessions.get(auth_id)
+            if sess is None:
+                return {"status": "expired", "done": False}
+            if status in ("logging", "pending", "canceled"):
+                sess["status"] = status
+        return _public(_sessions.get(auth_id, {"status": "pending"}))
+
+    # ---------------- 以下是锁外段：可以做网络与 DB ----------------
+    result: dict = {"status": "failed", "error": "接力中断"}
+    try:
+        result = _relay_success(db, auth_id, token)
+    except Exception as exc:  # noqa: BLE001 - 接力异常必须落到会话里，不能冒出 500
+        logger.warning("扫码接力异常 auth_id=%s: %s", auth_id, type(exc).__name__)
+        result = {"status": "failed",
+                  "error": "授权接力失败（%s），请重试或改用扫描本机"
+                           % type(exc).__name__}
+    finally:
+        with _lock:
+            sess = _sessions.get(auth_id)
+            if sess is not None:
+                sess.pop("relaying", None)
+                if isinstance(result, dict):
+                    # 把接力结论一次性写回（status / account / warning / error）
+                    sess.update({k: v for k, v in result.items()
+                                 if k in ("status", "account", "warning",
+                                          "error", "confirm_required")})
+    with _lock:
+        return _public(_sessions.get(auth_id, {"status": "failed"}))
+
+
+def _relay_success(db, auth_id: str, token: str) -> dict:
+    """扫码成功后的**官方授权接力**（锁外执行，返回要写回会话的字段）。
+
+    照 WorkBuddy / Bohrium 的形态：服务端自己把该走的握手走完，用户只需
+    在手机上点「确认」，控制台这边**自动**变成已完成（前端轮询到 `done`
+    就关抽屉并刷新账号列表，无需用户回电脑再点任何东西）。
+
+    三步：
+      1. 无条件补 `iam/confirm`（官方客户端在 200901 时做的那一步，幂等）；
+      2. 用目录接口验活（最便宜的可用性判据）；
+      3. 凭证结构合法就**入库**；验活失败只降级成 warning，不判死。
+
+    ## 为什么第 3 步不按「验活成功」判入库
+
+    「此刻能不能列目录」受上游灰度 / 会话握手影响，会变；而「有合法
+    sub/exp」不会变。判死等于让用户白扫一次 —— 这跟 `sync_quota` 里
+    「积分接口 403 不等于凭证失效」是同一条口径。
+    """
+    from admin.platform.raccoon.core import client as raccoon_client
+    from admin.platform.raccoon.services import accounts as raccoon_accounts
+
+    if not token:
+        return {"status": "failed", "error": "官方返回 success 但没有 access_token"}
+
+    # ---- 1) 无条件补 IAM 确认 ----
+    confirmed = iam_confirm(token)
+    logger.info("扫码接力 auth_id=%s iam_confirm=%s", auth_id, confirmed)
+
+    # ---- 2) 目录验活（确认没落地时再补一次）----
+    models: list | None = None
+    verify_error: Exception | None = None
+    try:
+        models = raccoon_client.fetch_models(token, "cn", None)
+    except raccoon_client.UpstreamError as exc:
+        verify_error = exc
+        if getattr(exc, "kind", "") == "confirm" and not confirmed:
+            if iam_confirm(token):
                 try:
                     models = raccoon_client.fetch_models(token, "cn", None)
-                except raccoon_client.UpstreamError as exc:
-                    if getattr(exc, "kind", "") == "confirm" and iam_confirm(token):
-                        try:
-                            models = raccoon_client.fetch_models(token, "cn", None)
-                        except raccoon_client.UpstreamError as retry_exc:
-                            confirm_failed = True
-                            first_error = retry_exc
-                        except Exception:  # noqa: BLE001 - 重试的意外异常按确认失败处理
-                            confirm_failed = True
-                    if models is None and not confirm_failed:
-                        sess["status"] = "failed"
-                        sess["error"] = str(exc.message or "扫码会话不可用")
-                        sess["confirm_required"] = (getattr(exc, "kind", "") == "confirm")
-                        logger.warning("扫码会话验证失败 auth_id=%s kind=%s",
-                                       auth_id, getattr(exc, "kind", ""))
-                        return _public(sess)
-                if confirm_failed:
-                    sess["status"] = "failed"
-                    sess["error"] = ("扫码成功且已补 IAM 确认，会话仍不可用（%s）；"
-                                     "请改用客户端凭证扫描/导入"
-                                     % getattr(first_error, "message", ""))
-                    sess["confirm_required"] = True
-                    return _public(sess)
-                if not models:
-                    sess["status"] = "failed"
-                    sess["error"] = ("扫码成功但拿不到模型目录（上游返回空清单），"
-                                     "该会话暂不可用；请改用客户端凭证扫描/导入")
-                    return _public(sess)
+                    verify_error = None
+                except raccoon_client.UpstreamError as retry_exc:
+                    verify_error = retry_exc
+    except Exception:  # noqa: BLE001 - 意外异常按「未能验活」处理
+        verify_error = None
 
-                # 直接入库（import_record 幂等：同 uid 更新）
-                from admin.platform.raccoon.services import accounts as raccoon_accounts
+    # ---- 3) 凭证结构合法就入库 ----
+    claims = _jwt_claims(token)
+    uid = str(claims.get("sub") or "")
+    exp = claims.get("exp")
+    if not uid:
+        return {"status": "failed",
+                "error": "官方返回的凭证里没有 sub（不是有效的 IAM 会话）"}
 
-                claims = _jwt_claims(token)
-                uid = str(claims.get("sub") or "")
-                exp = claims.get("exp")
-                record = {"token": token, "uid": uid,
-                          "expiresAt": int(exp * 1000) if isinstance(exp, (int, float)) and exp else None,
-                          "source": "webauth"}
-                try:
-                    raccoon_accounts.import_record(db, record)
-                    db.commit()
-                    sess["status"] = "done"
-                    sess["account"] = {"uid": uid, "name": "小浣熊 " + (uid[-4:] if len(uid) >= 4 else "auth")}
-                except ValueError as exc:
-                    sess["status"] = "failed"
-                    sess["error"] = "凭证入库失败：%s" % exc
-            else:
-                sess["status"] = "failed"
-                sess["error"] = "官方返回 success 但没有 access_token"
-        elif status in ("logging", "pending", "canceled"):
-            sess["status"] = status
-    return _public(_sessions.get(auth_id, {"status": "pending"}))
+    record = {"token": token, "uid": uid,
+              "expiresAt": int(exp * 1000) if isinstance(exp, (int, float)) and exp else None,
+              "source": "webauth"}
+    try:
+        raccoon_accounts.import_record(db, record)
+        db.commit()
+    except ValueError as exc:
+        return {"status": "failed", "error": "凭证入库失败：%s" % exc}
+
+    acc_name = "小浣熊 " + (uid[-4:] if len(uid) >= 4 else "auth")
+    if models:
+        logger.info("扫码接力完成 auth_id=%s 模型数=%d", auth_id, len(models))
+        return {"status": "done", "account": {"uid": uid, "name": acc_name}}
+
+    # 降级：已入库，但这次会话暂时不能列目录
+    logger.warning("扫码接力降级 auth_id=%s iam_confirm=%s err=%s",
+                   auth_id, confirmed,
+                   getattr(verify_error, "kind", "-") if verify_error else "-")
+    detail = ""
+    if verify_error is not None:
+        detail = "（%s）" % str(getattr(verify_error, "message", "") or "")[:80]
+    return {
+        "status": "done",
+        "account": {"uid": uid, "name": acc_name},
+        "warning": (
+            "凭证已入库，但这个扫码会话暂时还不能列模型目录%s。"
+            "账号已经保存，后台会自动重试；若对话提示「会话不可用」，"
+            "请回小浣熊客户端登录一次后改用「扫描本机」。" % detail),
+    }
 
 
 def cancel(auth_id: str) -> dict:
@@ -373,6 +436,9 @@ def _public(sess: dict) -> dict:
         "done": status == "done",
         "account": sess.get("account"),
         "error": sess.get("error"),
+        # 入库成功但会话暂时验活失败时的提示（`done` + warning）。
+        # 与 `error` 分开：error 表示没入库，warning 表示入库了但有保留。
+        "warning": sess.get("warning"),
         # 图片地址每次轮询都带上：前端把 poll 结果 merge 进 session，缺了它
         # 会被空值覆盖（本次修复前 begin 本来就没给，抽屉占位出不来二维码）。
         "qr_image": sess.get("qr_image") or "",

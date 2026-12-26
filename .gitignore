@@ -467,6 +467,10 @@ meoo/
 !tests/test_raccoon_message_fidelity.py
 !tests/test_raccoon_account_ban.py
 !tests/test_raccoon_import_throttle.py
+# 小浣熊授权登录回归（2026-12-26）：锁「无感官方接力」——扫码成功后必须
+# 无条件补 iam/confirm、验活失败降级而不是判死、接力期间不得持有全局锁
+# （否则用户点「取消/重开」会一直转圈）。旧实现这三层都在错。
+!tests/test_raccoon_auth_relay.py
 
 # 本机排障与验证产物（含测试库、截图、临时脚本，绝不入库）
 .mysql-*

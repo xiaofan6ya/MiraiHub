@@ -35,15 +35,23 @@ def begin(mode: str, db, ip: str) -> dict:
 
 def poll(session_id: str, db, info: dict) -> dict:
     result = webauth.poll(db, str(info.get("data", {}).get("inner") or ""))
-    if result.get("confirm_required"):
+    if result.get("confirm_required") and not result.get("done"):
         return {"status": "failed",
                 "message": "扫码成功但上游会话不可用，请改用其它平台或联系管理员"}
     if result.get("done"):
         _sanitize_and_consume(db, result.get("account"), info)
-        return {"status": "done", "account": _masked_view(result.get("account"))}
+        payload = {"status": "done", "account": _masked_view(result.get("account"))}
+        # 凭证已入库但这次会话暂时验活失败：**仍报 done**（账号确实进池了），
+        # 额外带一条 warning 让前端说明「已保存，若对话不可用请重扫」。
+        # 不能报 failed —— 那会让用户以为白扫一次、并去重试同一个动作。
+        warning = result.get("warning")
+        if warning:
+            payload["warning"] = str(warning)
+            payload["degraded"] = True
+        return payload
     if str(result.get("status")) == "failed":
         return {"status": "failed",
-                "message": "授权未完成，请重新开始"}
+                "message": result.get("error") or "授权未完成，请重新开始"}
     if str(result.get("status")) == "expired":
         return {"status": "expired"}
     return {"status": "pending"}
