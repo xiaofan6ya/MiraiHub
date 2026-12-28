@@ -187,6 +187,7 @@ tests/*
 !tests/test_marvis_content_fingerprint.py
 !tests/test_marvis_device_binding.py
 !tests/test_marvis_egress_pool.py
+!tests/test_freecode_client_parity.py
 !tests/test_marvis_qimei_assign.py
 !tests/test_raccoon_quota_classification.py
 !tests/test_raccoon_quota_surface.py
