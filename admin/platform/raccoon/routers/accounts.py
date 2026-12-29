@@ -301,25 +301,123 @@ def import_local(body: ImportLocalIn | None = None,
 # 扫码授权（免客户端）：官方 IAM 小程序扫码登录，成功即入库
 # ---------------------------------------------------------------------------
 @router.post("/auth/begin")
-def auth_begin(_: bool = Depends(require_admin)):
-    """创建扫码会话：返回 auth_id + 二维码内容（前端渲染二维码）。"""
+def auth_begin(request: Request, _: bool = Depends(require_admin)):
+    """创建授权会话：**点击授权**（中继页），不是扫码。
+
+    2026-12-26 起默认走中继页：服务端登记会话 → 返回中继页地址 →
+    用户在自己浏览器里打开，页面嵌着官方 `/authorize`，登录后点「确认」
+    就自动入池（同 WorkBuddy / Bohrium 的官方授权接力形态）。
+
+    旧的扫码链路（`webauth.begin`）保留可用：手机上有小浣熊 App 时仍可扫码。
+    要它请显式传 `?mode=qr`。
+    """
     from admin.platform.raccoon.services import webauth
 
+    mode = (request.query_params.get("mode") or "").strip().lower()
+    if mode == "qr":
+        try:
+            return webauth.begin()
+        except RuntimeError as exc:
+            raise HTTPException(502, detail="官方授权服务不可用：%s" % exc) from exc
+
+    from admin.platform.raccoon.services import relay
+
+    base = str(request.base_url).rstrip("/")
     try:
-        return webauth.begin()
-    except RuntimeError as exc:
-        raise HTTPException(502, detail="官方授权服务不可用：%s" % exc) from exc
+        return relay.start(base)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("小浣熊中继授权启动失败：%s", type(exc).__name__)
+        raise HTTPException(502, detail="启动授权页失败：%s" % type(exc).__name__) from exc
+
+
+@router.get("/auth/page")
+def auth_page(request: Request, sid: str = "", k: str = "", stage: str = ""):
+    """中继页（浏览器直接打开，**不分管理员鉴权** —— 自带 sid+k 凭证）。
+
+    这是 `<iframe>` / `window.open` 的落地页，浏览器不会带
+    `X-Admin-Token` header，所以只能靠 URL 上的 `sid` + `k` 校验。
+    """
+    import secrets as _secrets
+
+    from fastapi.responses import HTMLResponse
+
+    from admin.platform.raccoon.services import relay
+
+    sid = (sid or "").strip()
+    k = (k or "").strip()
+    if not relay.check_session(sid, k):
+        return HTMLResponse(
+            "<!doctype html><meta charset='utf-8'>"
+            "<p style='font:14px sans-serif;padding:24px'>"
+            "授权会话无效或已过期，请回控制台重新发起。</p>",
+            status_code=404)
+
+    nonce = _secrets.token_urlsafe(16)
+    html = relay.relay_page(sid, k, base=str(request.base_url).rstrip("/"),
+                            stage=stage, nonce=nonce)
+    resp = HTMLResponse(html)
+    # 内联脚本必须带 nonce：全局 CSP 对 /api/* 的 HTML 是 'script-src self'
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "script-src 'self' 'nonce-%s'; frame-src https://xiaohuanxiong.com "
+        "https://*.xiaohuanxiong.com; connect-src 'self'; default-src 'self'"
+        % nonce)
+    # iframe 要能嵌官方授权页
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
+class ClaimIn(BaseModel):
+    """中继页回传：`code`（授权码）或 `token`（兜底粘贴）。"""
+
+    sid: str = ""
+    k: str = ""
+    code: str = ""
+    token: str = ""
+
+
+@router.post("/auth/claim")
+def auth_claim(body: ClaimIn):
+    """中继页收码 → 换票 → 入库（**不分管理员鉴权**，自带 sid+k）。"""
+    from admin.platform.raccoon.services import relay
+
+    return relay.claim(body.sid, body.k, code=body.code, token=body.token)
+
+
+@router.get("/auth/relay-poll")
+def auth_relay_poll(sid: str = "", k: str = ""):
+    """中继模式的轮询（**不分管理员鉴权**，前端带 sid+k）。"""
+    from admin.platform.raccoon.services import relay
+
+    if not relay.check_session(sid, k):
+        return {"status": "expired", "done": False}
+    return relay.poll(sid)
 
 
 @router.get("/auth/poll")
-def auth_poll(auth_id: str = "", _: bool = Depends(require_admin),
+def auth_poll(auth_id: str = "", k: str = "",
+              _: bool = Depends(require_admin),
               db: Session = Depends(get_db)):
-    """轮询扫码状态；success 时已入库。"""
+    """轮询授权状态；success 时已入库。
+
+    两种会话都认：
+      * 中继会话（`rc-relay-…`）→ 走 relay.poll
+      * 扫码会话（`raccoon-auth-…`）→ 走 webauth.poll
+    """
+    aid = (auth_id or "").strip()
+    if not aid:
+        raise HTTPException(400, detail="缺少 auth_id")
+    if aid.startswith("rc-relay-"):
+        from admin.platform.raccoon.services import relay
+
+        if not relay.check_session(aid, k):
+            return {"status": "expired", "done": False}
+        return relay.poll(aid)
+
     from admin.platform.raccoon.services import webauth
 
-    if not auth_id.strip():
-        raise HTTPException(400, detail="缺少 auth_id")
-    return webauth.poll(db, auth_id.strip())
+    return webauth.poll(db, aid)
 
 
 @router.get("/auth/qr.svg")
