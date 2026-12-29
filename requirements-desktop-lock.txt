@@ -9,6 +9,10 @@ cffi==2.1.1
 click==8.5.0
 clr_loader==0.3.1
 cryptography==50.0.2
+# FreeCode 上游传输层（BoringSSL + Chromium TLS 指纹）。
+# 运行时依赖只有 cffi 与 certifi（两者上面已锁），但它的子模块有延迟导入，
+# 打包时要靠 desktop/miraihub.spec 里显式 collect_submodules('curl_cffi')。
+curl_cffi==0.17.1
 exceptiongroup==1.3.1
 fastapi==0.143.0
 greenlet==3.5.6
