@@ -249,15 +249,24 @@ def openai_to_anthropic(body: dict) -> dict:
 
 
 def anthropic_to_openai(data: dict, model: str = "") -> dict:
-    """Anthropic 消息体 → OpenAI `chat.completion`。"""
+    """Anthropic 消息体 → OpenAI `chat.completion`。
+
+    `thinking` 块（请求侧开了 `thinking` 的思考模型才会吐）映射成
+    `reasoning_content`（DeepSeek/主桥 G4 的回传口径），**不能混进
+    `content`** —— 客户端把正文渲染出来就是「思考标签泄漏」。
+    `redacted_thinking` 是密文，没有可展示价值，丢弃。
+    """
     blocks = data.get("content") or []
     texts: list[str] = []
+    thinking: list[str] = []
     tool_calls: list[dict] = []
     for block in blocks:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
             texts.append(str(block.get("text") or ""))
+        elif block.get("type") == "thinking":
+            thinking.append(str(block.get("thinking") or ""))
         elif block.get("type") == "tool_use":
             tool_calls.append({
                 "id": str(block.get("id") or ""),
@@ -268,6 +277,8 @@ def anthropic_to_openai(data: dict, model: str = "") -> dict:
             })
     usage = data.get("usage") or {}
     message: dict = {"role": "assistant", "content": "".join(texts) or None}
+    if thinking:
+        message["reasoning_content"] = "".join(thinking)
     if tool_calls:
         message["tool_calls"] = tool_calls
     prompt_tokens = int(usage.get("input_tokens") or 0)
@@ -400,6 +411,13 @@ class AnthropicToOpenAiStream:
                 text = str(delta.get("text") or "")
                 if text:
                     out.append(self._chunk({"content": text}))
+            elif delta.get("type") == "thinking_delta":
+                # 思考块增量 → `reasoning_content`（与主桥 G4 / DeepSeek 口径
+                # 一致）。不认这个字段的客户端自然忽略，认的能渲染思考链；
+                # 绝不能并进 `content`，否则思考过程混进正文。
+                thinking = str(delta.get("thinking") or "")
+                if thinking:
+                    out.append(self._chunk({"reasoning_content": thinking}))
             elif delta.get("type") == "input_json_delta":
                 partial = str(delta.get("partial_json") or "")
                 ordinal = self.block_tool.get(index)
