@@ -530,3 +530,4 @@ capture_freecode.py
 
 # 根目录下的临时截图（UI 对比 / 调试产物，不入库；assets 里的不受影响）
 /_*.png
+!tests/test_marvis_tool_pack.py
