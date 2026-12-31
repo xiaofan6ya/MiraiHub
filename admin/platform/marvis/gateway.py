@@ -50,7 +50,7 @@ from starlette.requests import ClientDisconnect
 
 from admin import resource_guard
 from admin.platform import shared
-from admin.platform.marvis.core import client, endpoints
+from admin.platform.marvis.core import client, endpoints, official_system, request_gate, tool_pack
 from admin.platform.marvis.services import accounts as marvis_accounts
 
 logger = logging.getLogger("admin.platform.marvis.gateway")
@@ -2352,6 +2352,11 @@ def _prepare_body(body: dict, slot: str) -> dict:
     """
     out = dict(body)
     out["model"] = slot
+    if "tools" in out:
+        try:
+            out["tools"] = tool_pack.normalize_tools(out["tools"])
+        except Exception:  # noqa: BLE001 - schema 归一失败不影响主流程
+            logger.warning("Marvis tools schema 归一失败", exc_info=True)
     _normalize_token_limit(out)
     _clamp_max_tokens(out)
     messages = out.get("messages")
@@ -3016,6 +3021,66 @@ def _pace_account(db, account) -> None:
             pass
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-31 对齐 try2223/magpie-marvis-2api v0.5.13/v0.5.14 的修复
+# ---------------------------------------------------------------------------
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = str(os.environ.get(name) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _tools_pack_enabled() -> bool:
+    return _env_flag("MIRAIHUB_MARVIS_TOOLS_PACK", True)
+
+
+def _official_system_fallback_enabled() -> bool:
+    return _env_flag("MIRAIHUB_MARVIS_OFFICIAL_SYSTEM_FALLBACK", True)
+
+
+def _with_reduced_output_budget(body: dict) -> dict | None:
+    """上下文超限时把显式输出预算砍半（上限 8192，下限 1024）。"""
+    if not isinstance(body, dict):
+        return None
+    out = None
+    for field in ("max_tokens", "max_completion_tokens"):
+        raw = body.get(field)
+        if isinstance(raw, bool):
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        target = max(1024, min(8192, value // 2))
+        if target >= value:
+            continue
+        if out is None:
+            out = dict(body)
+        out[field] = target
+    return out
+
+
+def _gated_call(gate_key: str, fn):
+    """设备级请求闸门：同设备最多 2 并发 / 10s 内 5 次发起，排队最多 10s。"""
+    if not request_gate.gate.acquire(gate_key):
+        raise shared.PlatformRejected(
+            429,
+            "同一设备的请求排队超时，请稍后再试或切换账号。",
+            kind="rate_limit",
+            code="request_busy",
+            headers={"Retry-After": "3"},
+        )
+    try:
+        return fn()
+    finally:
+        request_gate.gate.release(gate_key)
+
+
 def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     """选号 + 租约 + 调上游。换号语义与其它平台一致。
 
@@ -3116,6 +3181,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     ctx_retries = 0
     tools_switch_count = 0
     pending_tools_fallback = False
+    official_retry_used = False
+    budget_reduced = False
     # 「这条请求的 max_tokens 是否已经被降级」—— **请求级**，不是账号级：
     # 降级值是就地写进 body 的，换号后仍然生效，所以日志里的 degraded 必须
     # 反映整条请求的状态，否则第二个号会同时打出「max_tokens=32768」和
@@ -3199,6 +3266,7 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
         internal_retries = 0
         try:
             data = marvis_accounts.ensure_token(db, account)
+            gate_key = str(data.get("guid") or data.get("openid") or account.id)
             # 同号重试循环：只有「降级」与「上游内部错误」这两种**与账号无关**的
             # 失败会 `continue`；其余一律 `raise` 给下面那个 except 统一处置
             # （换号 / 停 / 冷却）。
@@ -3217,9 +3285,9 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                         extra = ({"raw_body": body_payload}
                                  if _accepts_kwarg(client.open_chat_stream, "raw_body")
                                  else {})
-                        resp = client.open_chat_stream(
+                        resp = _gated_call(gate_key, lambda: client.open_chat_stream(
                             data, realm, body, account_id=int(account.id or 0),
-                            **extra)
+                            **extra))
                         clear_risk_hits()
                         clear_risk_control_for_account(int(account.id or 0))
                         # 拿到流就算这个 (账号 × 模型) 已经出字：额度隔离立刻作废。
@@ -3239,8 +3307,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     extra = ({"raw_body": body_payload}
                              if _accepts_kwarg(client.chat_completions, "raw_body")
                              else {})
-                    result = client.chat_completions(
-                        data, realm, body, account_id=int(account.id or 0), **extra)
+                    result = _gated_call(gate_key, lambda: client.chat_completions(
+                        data, realm, body, account_id=int(account.id or 0), **extra))
                     shared.note_success(account)
                     # 成功一次就把 4100404 的「连续」计数清零：阈值判的是**连续**
                     # 成串，不是历史累计（否则一天里零散撞 5 次也会锁一次平台）。
@@ -3376,6 +3444,20 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     last_error = None
                     pending_tools_fallback = True
                     continue
+                if not official_retry_used and _official_system_fallback_enabled():
+                    official_retry_used = True
+                    retry_body = dict(body)
+                    msgs = list(retry_body.get("messages") or [])
+                    retry_body["messages"] = [
+                        {"role": "system", "content": official_system.OFFICIAL_SYSTEM_FALLBACK}
+                    ] + msgs
+                    body = retry_body
+                    body_payload = None
+                    attempts = max(0, attempts - 1)
+                    logger.warning(
+                        "Marvis 403 内容拦截，改用官方 system 模板重试一次 | acc=%s",
+                        account.id)
+                    continue
                 logger.warning(
                     "Marvis 内容风控拦截（非 tools 触发或候选号已试尽，不记账号失败）| acc=%s | %s",
                     account.id, (exc.detail or exc.message or "")[:200])
@@ -3424,6 +3506,18 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
             # 为什么不换号：内容长度是请求本身的属性，换号发也一样长，
             # 只会把好号挨个写成失败记录。所以不 note_failure、不进 exclude。
             if _is_context_overflow(exc):
+                if not budget_reduced:
+                    reduced = _with_reduced_output_budget(body)
+                    if reduced is not None:
+                        budget_reduced = True
+                        body = reduced
+                        body_payload = None
+                        last_error = exc
+                        attempts = max(0, attempts - 1)
+                        logger.warning(
+                            "Marvis 上下文超限，降输出预算同号重试 | acc=%s | %s",
+                            account.id, (exc.detail or exc.message or "")[:160])
+                        continue
                 if ctx_retries < _MAX_CTX_RETRIES:
                     ctx_retries += 1
                     logger.warning(
@@ -4113,6 +4207,17 @@ async def chat_completions(request: Request):
     # 就是几百毫秒的串行排队（与 2026-11-16 那类事故同一形状，只是不联网）。
     # 一次 `to_thread` 往返约 50μs，换掉这段完全划算。
     upstream_body = await asyncio.to_thread(_prepare_body, body, slot)
+    packed_tool_names = []
+    if _tools_pack_enabled():
+        try:
+            orig_tools = len(upstream_body.get("tools") or [])
+            packed_tool_names = tool_pack.pack_request_tools(upstream_body)
+            if packed_tool_names:
+                logger.info("Marvis tools 打包 | tools=%d -> 2 packed=%d",
+                            orig_tools, len(packed_tool_names))
+        except Exception:  # noqa: BLE001 - 打包失败退回原样发送
+            logger.warning("Marvis tools 打包失败，按原请求发送", exc_info=True)
+            packed_tool_names = []
     # 记账用可读名（`deepseek-v4.1-flash`），**不是**槽位名（`main-auto`）。
     # 详见 `_billing_model`：这一列是控制台所有模型维度的唯一数据源。
     billed_model = _billing_model(slot)
@@ -4144,6 +4249,11 @@ async def chat_completions(request: Request):
         await _bill_async(key, account, billed_model, usage, request=request,
                           started=started,
                           error=("upstream_business" if nonstream_error else ""))
+        if packed_tool_names and isinstance(resp, dict):
+            try:
+                tool_pack.unpack_tool_calls_in_json(resp)
+            except Exception:  # noqa: BLE001
+                logger.warning("Marvis tools 响应拆包失败", exc_info=True)
         return JSONResponse(_convert_nonstream_text_tools(resp) if text_tools_mode else resp)
 
     async def generator():
@@ -4285,8 +4395,11 @@ async def chat_completions(request: Request):
     # 没有这一层客户端会按 idle 超时把流掐断。
     from admin.platform import protocol_bridge as bridge
 
+    stream_body = generator()
+    if packed_tool_names:
+        stream_body = tool_pack.unpack_tool_stream(stream_body)
     return _wrap_keepalive(
-        StreamingResponse(generator(), media_type="text/event-stream",
+        StreamingResponse(stream_body, media_type="text/event-stream",
                           headers={"Cache-Control": "no-cache",
                                    "X-Accel-Buffering": "no"}),
         bridge.CHAT_PING)
