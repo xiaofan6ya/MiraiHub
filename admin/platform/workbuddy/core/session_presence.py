@@ -224,6 +224,7 @@ def heartbeat(endpoint: str, token: str, *, domain: str = "",
         next_s = clamp_interval(next_s)
         return {"ok": r.status_code == 200, "status": r.status_code,
                 "next_s": next_s,
+                "preview": (r.text or "")[:200] if r.status_code != 200 else "",
                 "disabled": r.status_code in (404, 501)}
     except Exception as exc:                                   # noqa: BLE001
         _logger.warning("wb_presence: heartbeat 异常 %s: %s",
@@ -499,6 +500,11 @@ def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict
 
         hb = heartbeat(endpoint, token, domain=domain, uid=real_uid, auth=full_auth)
         stats["heartbeats"] += 1
+        _logger.info(
+            "wb_presence: 心跳 uid=%s acc=%s status=%s ok=%s next_s=%s stopped_prev=%s preview=%s",
+            real_uid[:8], acc_id, hb.get("status"), hb.get("ok"),
+            hb.get("next_s"), bool((st or {}).get("stopped")),
+            hb.get("preview") or "")
         if hb.get("status") in (401, 403):
             _POOL_STATE[acc_id] = {
                 "fp": fp, "token": token, "failures": 0,

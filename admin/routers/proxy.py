@@ -439,11 +439,12 @@ def _upstream_extra_headers(request: Request, purpose: str = "conversation",
     headers = identity.identity_headers(purpose)
     headers.update(identity.trace_headers(conversation, turn))
     uid = getattr(account, "uid", "") or ""
-    if uid:
-        enterprise = (getattr(account, "enterprise_id", "") or "").strip()
-        is_ent = bool(enterprise and enterprise.lower() not in ("personal", "none"))
-        headers.update(identity.auth_identity_headers(uid, enterprise, private_data=is_ent))
-    headers["X-Domain"] = "www.workbuddy.cn"
+    if identity.chat_header_profile() != "legacy":
+        if uid:
+            enterprise = (getattr(account, "enterprise_id", "") or "").strip()
+            is_ent = bool(enterprise and enterprise.lower() not in ("personal", "none"))
+            headers.update(identity.auth_identity_headers(uid, enterprise, private_data=is_ent))
+        headers["X-Domain"] = "www.workbuddy.cn"
     # 设备号：**这个账号自己的** qimei36（见 core/qimei.py）。
     # 共用一串 = 全池绑在同一台机器上，一个号出事其余连坐；所以由 uid 派生。
     headers.update(identity.device_headers(
@@ -2221,6 +2222,11 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
 
 
 def _headers_for_attempt(sess, extra):
+    if identity.chat_header_profile() == "legacy":
+        prepared = getattr(sess, '_gateway_headers', None)
+        if isinstance(prepared, dict):
+            return {**prepared, **dict(extra or {})}
+        return sess.get_headers(extra=extra)
     merged_extra = dict(extra or {})
     # 兜底：即便调用方没传 account（如部分 responses/messages 分支），也从会话补出
     # 5.13.2 要求的 X-Auth-Method / X-Userinfo / 企业号 X-Private-Data。
@@ -3512,6 +3518,27 @@ async def chat_completions(
                                         last_err_kind = kind
                                         last_err_msg = text
                                         last_err_status = r.status_code
+                                        if kind == "session_dead":
+                                            # 401 session_dead 若池里已无其它立即可用候选，
+                                            # 不要再进 _select_account_with_wait 空转 90s
+                                            # 把真实 401 掩盖成 no_account / 静默超时。
+                                            status_out = r.status_code
+                                            try:
+                                                _nxt = await _blocking_call(
+                                                    _select_account, db2,
+                                                    exclude_ids=set(tried_ids),
+                                                    min_balance=1, mark_picked=False,
+                                                    model=m,
+                                                    account_id=getattr(key, "account_id", None),
+                                                    key_id=key.id, key=key)
+                                            except Exception:
+                                                _nxt = None
+                                            if _nxt is None:
+                                                _logger.warning(
+                                                    "session_dead 后无其它立即可用候选（已试 %d 个账号），"
+                                                    "立即返回上游错误不再排队: %s",
+                                                    len(tried_ids), (last_err_msg or "")[:200])
+                                                break
                                         # 6004 / 11102 only reject this account-model pair.
                                         # Try the next account before another model.
                                         await pool.rotate_backoff_async(min(rotate_idx, 1))
@@ -3893,6 +3920,20 @@ async def chat_completions(
             await _record_gateway_rejection(exc, key.id, request)
             text = json.dumps(exc.payload(), ensure_ascii=False)
             yield text if aggregate else f'data: {text}\n\n'
+        except BaseException as exc:
+            try:
+                _elapsed = int((time.perf_counter() - request_start) * 1000)
+                _col = "".join(collected)
+                _logger.warning(
+                    "[chat-stream] 非普通异常退出 type=%s delivered=%s elapsed_ms=%s "
+                    "acc_id=%s last_err_kind=%s last_err_status=%s collected_len=%s "
+                    "collected_head=%r",
+                    type(exc).__name__, delivered, _elapsed, final_acc_id,
+                    last_err_kind, last_err_status, len(_col), _col[:300],
+                    exc_info=isinstance(exc, Exception))
+            except Exception:
+                pass
+            raise
         finally:
             # 兜底释放租约：流被客户端中断（CancelledError）时也必须归还名额，
             # 否则那个账号的在途计数永远减不回去，最终被永久排除在选号之外。

@@ -162,7 +162,14 @@ def device_headers(uid: str = "", phone: str = "", auth=None) -> dict:
     正确行为 —— 打包分发给别人的客户端（EXE / APK）不会因为漏了这行配置
     而退回旧画象。要回滚才显式写 `all`。
     """
-    scope = (os.getenv("ADMIN_WB_QIMEI_SCOPE", "login") or "login").strip().lower()
+    default_scope = "login"
+    try:
+        from admin.platform.workbuddy.core import upstream_identity as _iu
+        if _iu.chat_header_profile() == "legacy":
+            default_scope = "all"
+    except Exception:
+        pass
+    scope = (os.getenv("ADMIN_WB_QIMEI_SCOPE", default_scope) or default_scope).strip().lower()
     if scope in ("login", "auth", "state"):
         return {}
     value = resolve(uid, phone, auth)

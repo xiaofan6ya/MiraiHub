@@ -580,10 +580,11 @@ class CredentialManager:
             "X-User-Id": account.get("uid", ""),
             "X-Domain": domain,
             "User-Agent": client_user_agent(),
-            "X-Client-Version": ver,
-            "X-Client-Platform": "windows",
-            "X-Client-Product": "WorkBuddy",
         }
+        if not self._legacy_chat_profile():
+            h["X-Client-Version"] = ver
+            h["X-Client-Platform"] = "windows"
+            h["X-Client-Product"] = "WorkBuddy"
         # 企业账号才发归属头：官方只在 enterpriseId 非空时设置它们，
         # 个人账号请求里根本没有这两个头（发空值反而是特征）。
         # `"personal"` 是个人版哨兵，绝不能当企业 ID 发出去。
@@ -619,12 +620,22 @@ class CredentialManager:
         if extra:
             h.update(extra)
         self._apply_device_headers(h, s)
+        if self._legacy_chat_profile():
+            return h
         try:
             from admin.platform.workbuddy.core.device_id import strip_forbidden_headers
             h = strip_forbidden_headers(h)
         except Exception:
             pass
         return h
+
+    @staticmethod
+    def _legacy_chat_profile() -> bool:
+        try:
+            from admin.platform.workbuddy.core import upstream_identity as _iu
+            return _iu.chat_header_profile() == "legacy"
+        except Exception:
+            return True
 
     def _apply_device_headers(self, headers: dict, session: dict) -> None:
         """补上**这个账号自己的**设备号（`X-Device-Id-List`）。

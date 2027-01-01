@@ -82,6 +82,23 @@ def enabled() -> bool:
     return os.getenv("ADMIN_UPSTREAM_IDENTITY_HEADERS", "1") != "0"
 
 
+def chat_header_profile() -> str:
+    """聊天请求头画像：`legacy`（默认）或 `official`。
+
+    * ``legacy``：完全还原 2026-12-31 10:30 启动进程（`d1e6b45~1`）的聊天头画像
+      —— 该画像当天连续跑通 405 笔多轮工具调用对话。`d1e6b45` 13:45 上线新画像后，
+      所有 WorkBuddy 会话都活不过第二笔对话（第一笔 200，随后 `Session has been revoked`）。
+    * ``official``：保留 `d1e6b45` 引入的 5.13.2 CLI 头画像（`X-Auth-Method` /
+      `X-Userinfo` / `X-Stainless-*` / `X-Private-Data: false` / `baggage` 等）。
+
+    环境变量 `ADMIN_WB_CHAT_HEADER_PROFILE` 每次现读，改完重启即生效。
+    """
+    val = (os.getenv("ADMIN_WB_CHAT_HEADER_PROFILE", "legacy") or "legacy").strip().lower()
+    if val in ("official", "5.13.2", "new", "v2"):
+        return "official"
+    return "legacy"
+
+
 def purpose_for(kind: str) -> str:
     """把内部端点名映射成上游用途串；未知端点按会话处理。"""
     mapped = PURPOSES.get((kind or "").strip().lower())
@@ -152,6 +169,19 @@ def identity_headers(purpose: str = DEFAULT_PURPOSE) -> dict:
     except Exception:  # 档案异常绝不能挡住转发
         base = {}
     desktop_version = str(base.get("X-IDE-Version") or cprofile.DEFAULTS["desktop_version"])
+    if chat_header_profile() == "legacy":
+        headers = {
+            "X-IDE-Name": str(base.get("X-IDE-Name") or "WorkBuddy"),
+            "X-IDE-Type": str(base.get("X-IDE-Type") or "WorkBuddy"),
+            "X-IDE-Version": desktop_version,
+            "X-Product": str(base.get("X-Product") or cprofile.DEFAULTS["product"]),
+            "X-Private-Data": "true",
+            "X-Agent-Intent": DEFAULT_INTENT,
+            "X-Agent-Runtime": DEFAULT_RUNTIME,
+        }
+        if purpose:
+            headers["X-Agent-Purpose"] = purpose
+        return headers
     headers = {
         "X-IDE-Name": str(base.get("X-IDE-Name") or "WorkBuddy"),
         "X-IDE-Type": str(base.get("X-IDE-Type") or "WorkBuddy"),
@@ -288,6 +318,27 @@ def trace_headers(conversation_id: str = "", turn_id: str = "") -> dict:
     if not enabled():
         return {}
     attempt = new_id()
+    if chat_header_profile() == "legacy":
+        message = turn_id or attempt
+        conversation = conversation_id or message
+        trace_id = os.urandom(16).hex()
+        span_id = os.urandom(8).hex()
+        parent_id = os.urandom(8).hex()
+        return {
+            "X-Request-ID": attempt,
+            "X-Conversation-Request-ID": attempt,
+            "X-Conversation-Message-ID": message,
+            "X-Root-Request-ID": message,
+            "X-Conversation-ID": conversation,
+            "traceparent": f"00-{trace_id}-{span_id}-01",
+            "b3": f"{trace_id}-{span_id}-1-{parent_id}",
+            "X-B3-TraceId": trace_id,
+            "X-B3-SpanId": span_id,
+            "X-B3-ParentSpanId": parent_id,
+            "X-B3-Sampled": "1",
+            "X-Trace-ID": trace_id,
+            "acp-connection-id": conversation,
+        }
     # X-Request-ID 与 X-Conversation-Message-ID 是同一个**消息级** id（每次请求新生成）；
     # X-Conversation-Request-ID 是用量去重键，必须每次上游调用新值（绝不绑死 turn_id，
     # 否则换号/重试会被上游折叠少记账）；X-Root-Request-ID 用根级 turn_id 做会话分层。

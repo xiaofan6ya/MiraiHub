@@ -1070,6 +1070,13 @@ def _refresh_balance(acc: Account, with_expiry: bool = False, on_error=None,
     """
     try:
         with backend.AccountSession(acc.auth_json, proxy=proxy) as sess:
+            try:
+                # 挂关闭兜底：若中途 401 触发 force_refresh 轮换 RT、随后请求仍抛异常，
+                # 也要把新 RT 用 CAS 落库，绝不把已轮换的旧 RT 留在库里触发重放撤会话。
+                from admin.accounts import credential_refresh as _cr
+                _cr.bind_persist(sess, int(getattr(acc, "id", 0) or 0), acc.auth_json)
+            except Exception:
+                pass
             bal = sess.fetch_balance()
             acc.balance_total = int(bal.get("total", 0) or 0)
             acc.balance_remain = int(bal.get("remain", 0) or 0)
