@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import IslandProvider from '@/components/feedback/IslandProvider.vue'
+import TermsGate from '@/components/TermsGate.vue'
 import {
   NConfigProvider,
   NDialogProvider,
@@ -32,7 +33,7 @@ const naiveDateLocale = computed(() => (locale.value === 'en-US' ? dateEnUS : da
     <n-loading-bar-provider>
       <n-message-provider :max="3" placement="top-right">
         <n-dialog-provider>
-          <IslandProvider><router-view /></IslandProvider>
+          <IslandProvider><TermsGate><router-view /></TermsGate></IslandProvider>
         </n-dialog-provider>
       </n-message-provider>
     </n-loading-bar-provider>

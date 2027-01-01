@@ -92,8 +92,12 @@ public class MainActivity extends Activity {
     /** 重新注入 --wb-safe-top：页面导航会换掉整个 DOM，落页后要补一次。 */
     private void injectSafeTop() {
         if (web == null || lastSafeTop < 0) return;
+        // onPageStarted 时 DOM 还没有 documentElement；早期直接访问会抛空引用，
+        // WebView 把异常报成「脚本执行失败：/admin:1」盖掉真正的启动状态。
         web.evaluateJavascript(
-            "document.documentElement.dataset.nativeShell='android';document.documentElement.style.setProperty('--wb-safe-top','" + lastSafeTop + "px')", null);
+            "(function(){try{var d=document.documentElement;if(!d)return;" +
+            "d.dataset.nativeShell='android';d.style.setProperty('--wb-safe-top','" + lastSafeTop + "px');" +
+            "}catch(e){}})()", null);
     }
     private TextView status;
     private FrameLayout boot;
@@ -586,8 +590,10 @@ public class MainActivity extends Activity {
     private boolean isAdmin(String url) {
         if (loadedOrigin == null || url == null) return false;
         Uri uri = Uri.parse(url);
-        return "http".equals(uri.getScheme()) && "127.0.0.1".equals(uri.getHost())
-            && uri.getPort() == Uri.parse(loadedOrigin).getPort() && "/admin".equals(uri.getPath());
+        if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost())
+                || uri.getPort() != Uri.parse(loadedOrigin).getPort()) return false;
+        String path = uri.getPath();
+        return "/admin".equals(path) || "/admin/".equals(path);
     }
     private boolean route(Uri uri) {
         if (isAdmin(uri.toString())) return false;

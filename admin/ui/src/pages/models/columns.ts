@@ -18,7 +18,7 @@ import {
   type TableRow,
 } from '@/components'
 import { usePlatformStore } from '@/stores/platform'
-import { FMT_EMPTY, fmtDuration, fmtInt, fmtPct } from '@/utils/format'
+import { FMT_EMPTY, fmtDuration, fmtFullTime, fmtInt, fmtPct } from '@/utils/format'
 import { useI18n } from '@/i18n'
 import {
   CAPABILITY_LABELS,
@@ -260,8 +260,31 @@ export function useModelColumns(deps: ModelColumnDeps): ComputedRef<TableColumn[
       ]),
     ]
     if (row.availableAccounts !== null) {
+      // tooltip 里补分平台明细：全局 `availableAccounts` 是跨平台累加，
+      // 某个平台冷却后会被别处的可用号盖住（2026-12-31 实测：workbuddy 仅 1 个号
+      // 触发 6004 日限流，模型行仍显示 143/143，肉眼完全看不出问题）。
+      const detailLines = [String(t('page.models.cell.accountsTitle'))]
+      const byPlatform = row.health?.by_platform || {}
+      const platKeys = Object.keys(byPlatform)
+      if (platKeys.length) {
+        detailLines.push('', String(t('page.models.cell.platformDetail')))
+        for (const plat of platKeys.sort()) {
+          const p = byPlatform[plat]
+          const dead = Number(p.available_accounts) === 0 && Number(p.eligible_accounts) > 0
+          const parts = [`${plat}: ${p.available_accounts}/${p.eligible_accounts}`]
+          if (dead) {
+            parts.push(String(t('page.models.cell.platformCooling')))
+            if (p.earliest_model_recovery) {
+              parts.push(String(t('page.models.cell.platformRecovery', {
+                time: fmtFullTime(p.earliest_model_recovery),
+              })))
+            }
+          }
+          detailLines.push((dead ? '⚠ ' : '· ') + parts.join(' · '))
+        }
+      }
       lines.push(
-        h(TitleTip, { content: String((t('page.models.cell.accountsTitle')) ?? '') }, { default: () => h(
+        h(TitleTip, { content: detailLines.join('\n') }, { default: () => h(
           'span',
           {
             class: 'models-limits__line',
@@ -269,6 +292,10 @@ export function useModelColumns(deps: ModelColumnDeps): ComputedRef<TableColumn[
           [
             h('span', { class: 'models-limits__label' }, t('page.models.cell.accounts')),
             h('span', { class: 'tnum' }, row.availableAccounts + '/' + (row.eligibleAccounts ?? 0)),
+            // 有平台冷却时直接标出来，不用悬停也能看见
+            row.exhaustedPlatforms.length
+              ? h('span', { class: 'models-limits__warn' }, ' ⚠ ' + row.exhaustedPlatforms.join(', '))
+              : null,
           ],
         ) }),
       )
@@ -281,9 +308,17 @@ export function useModelColumns(deps: ModelColumnDeps): ComputedRef<TableColumn[
     // 没有任何样本：只显示一个「—」（原来是「TTFT — 无样本 0 次」三段拼在一起，第 1 轮审查 P0-7/8）。
     if (row.requests <= 0 && row.successRate === null && (row.ttftP50 === null || row.ttftP50 <= 0)) {
       const noAccounts = row.availableAccounts === 0 && (row.eligibleAccounts || 0) > 0
+      const deadPlatforms = row.exhaustedPlatforms
       return h('div', { class: 'models-health' }, [
         h(TitleTip, { content: String((t('page.models.cell.noSamples')) ?? '') }, { default: () => h('span', { class: 'models-dash' }, FMT_EMPTY) }),
-        noAccounts ? h(Badge, { tone: 'danger' }, { default: () => t('page.models.cell.noAccounts') }) : null,
+        noAccounts
+          ? h(Badge, { tone: 'danger' }, { default: () => t('page.models.cell.noAccounts') })
+          : deadPlatforms.length
+            ? h(Badge, { tone: 'warn' }, {
+                default: () => t('page.models.cell.platformNoAccounts',
+                  { platform: deadPlatforms.join(', ') }),
+              })
+            : null,
       ])
     }
     const successRate = row.successRate
@@ -305,7 +340,12 @@ export function useModelColumns(deps: ModelColumnDeps): ComputedRef<TableColumn[
       ]),
       row.availableAccounts === 0 && (row.eligibleAccounts || 0) > 0
         ? h(Badge, { tone: 'danger' }, { default: () => t('page.models.cell.noAccounts') })
-        : null,
+        : row.exhaustedPlatforms.length
+          ? h(Badge, { tone: 'warn' }, {
+              default: () => t('page.models.cell.platformNoAccounts',
+                { platform: row.exhaustedPlatforms.join(', ') }),
+            })
+          : null,
     ])
   }
 

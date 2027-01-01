@@ -70,6 +70,23 @@ def _model_health_uncached(db, hours=24):
     configs = {c.model_id: c for c in db.query(ModelConfig).filter(
         ModelConfig.level == "system", ModelConfig.enabled == 1).all()}
     limits = db.query(AccountModelCooldown).filter(AccountModelCooldown.until > now).all()
+    # 平台维度索引（2026-12-31）。
+    #
+    # 同一个上游 id 在不同平台是**不同渠道**：workbuddy 的 `deepseek-v4.1-flash`
+    # 是免费档，trae 的同名模型是 `x0.06`，冷却也各自独立。上面那份
+    # `{model_id: config}` 索引把同名模型互相覆盖，于是 `free` 取到的是
+    # 「最后一条扫到的平台」的倍率；`accounts` 又是跨平台累加 ——
+    # 实测：workbuddy 只有 1 个号且 6004 日限流冷却到 16:30，
+    # 模型行仍显示 `available 143/143`，面板上完全看不出这个平台已经没号可用。
+    # 下面按平台再算一遍，供前端在「可用号」的提示里分平台展示。
+    _acct_platform = {a.id: str(getattr(a, "platform", "") or "") for a in accounts}
+    _accounts_by_platform: dict = {}
+    for _a in accounts:
+        _accounts_by_platform.setdefault(_acct_platform.get(_a.id, ""), []).append(_a)
+    _configs_by_platform: dict = {}
+    for _c in db.query(ModelConfig).filter(
+            ModelConfig.level == "system", ModelConfig.enabled == 1).all():
+        _configs_by_platform.setdefault(str(_c.platform or ""), {})[_c.model_id] = _c
     grouped = db.query(UsageLog.model, UsageLog.error_kind, func.count(UsageLog.id)).filter(
         UsageLog.created_at >= since).group_by(UsageLog.model, UsageLog.error_kind).all()
     counts = {}
@@ -125,7 +142,47 @@ def _model_health_uncached(db, hours=24):
         else:
             tps_stats["mean"] = None
             tps_stats["samples"] = 0
+        # 分平台算一遍（见上方 `_accounts_by_platform` 的说明）。
+        # 只保留「该平台确实有这个模型」的项：没配置也没冷却的平台不参与，
+        # 免得把无关平台灌进 tooltip。
+        by_platform: dict = {}
+        for _plat, _plat_accounts in _accounts_by_platform.items():
+            _plat_cfg = (_configs_by_platform.get(_plat) or {}).get(model)
+            _plat_cooling = [r for r in cooling
+                             if _acct_platform.get(r.account_id, "") == _plat]
+            if _plat_cfg is None and not _plat_cooling:
+                continue
+            _plat_free = (_plat_cfg is not None
+                          and float(_plat_cfg.credit_multiplier or 0) == 0)
+            _plat_blocked = {r.account_id for r in _plat_cooling}
+            # `eligible` 的口径与全局那层**故意不同**：这里不把冷却中的号剔除，
+            # 而是表示「本平台有多少个号本来能接这个模型」。这样 workbuddy 会显示
+            # `0/1`（1 个号、但被冷却拿走），前端 `available===0 && eligible>0`
+            # 的红色「无可用号」badge 才能正确亮起；若把冷却号也算掉的 0/0，
+            # 前端会当成「该平台没有这个模型」，什么提示都不给 —— 正是本次报障。
+            _plat_eligible = [
+                a for a in _plat_accounts
+                if a.status == "active" and not _looks_login_dead(a, now)
+                and all(getattr(a, _f) is None or getattr(a, _f) <= now
+                        for _f in ("cool_until", "breaker_until", "degrade_until"))
+                and (_plat_free or (a.balance_remain or 0) > 0)
+            ]
+            _plat_available = [
+                a for a in _plat_eligible
+                if a.id not in _plat_blocked
+                and not POOL.inflight.full(POOL.key_for(a), POOL.limit_for(a))
+            ]
+            by_platform[_plat or "(default)"] = {
+                "free": _plat_free,
+                "eligible_accounts": len(_plat_eligible),
+                "available_accounts": len(_plat_available) if not waf and _plat_cfg else 0,
+                "limited_accounts": len(_plat_blocked),
+                "limit_reasons": dict(Counter(r.kind for r in _plat_cooling)),
+                "earliest_model_recovery": min(
+                    (r.until for r in _plat_cooling), default=None),
+            }
         result.append({"model": model, "enabled": config is not None, "free": free,
+                       "by_platform": by_platform,
                        "eligible_accounts": len(eligible),
                        "available_accounts": len(available) if not waf and config else 0,
                        "limited_accounts": len(blocked),
@@ -142,6 +199,10 @@ def _model_health_uncached(db, hours=24):
     for item in result:
         reset = item["earliest_model_recovery"]
         item["earliest_model_recovery"] = reset.isoformat() + "Z" if reset else None
+        # 分平台明细里的恢复时间同样要序列化（datetime 不能直接进 JSON）。
+        for _p in (item.get("by_platform") or {}).values():
+            _r = _p.get("earliest_model_recovery")
+            _p["earliest_model_recovery"] = _r.isoformat() + "Z" if _r else None
     return {"items": result, "usage_scope": "gateway_only", "range_hours": hours,
             "risk": risk_health(db, now),
             "observed_at": now.isoformat() + "Z", "waf_remaining_seconds": waf,

@@ -18,7 +18,9 @@ describe('登录页', () => {
   it('渲染用户名/密码与登录按钮', () => {
     const wrapper = mount(LoginPage)
     expect(wrapper.find('h1').text()).toContain('MiraiHub')
-    expect(wrapper.findAll('input')).toHaveLength(2)
+    expect(wrapper.findAll('input[name=username]')).toHaveLength(1)
+    expect(wrapper.findAll('input[name=password]')).toHaveLength(1)
+    expect(wrapper.find('input[type=checkbox]').exists()).toBe(true)
     expect(wrapper.find('button[type=submit]').text()).toContain('登录')
   })
 
@@ -41,6 +43,7 @@ describe('登录页', () => {
     const inputs = wrapper.findAll('input')
     await inputs[0].setValue('admin')
     await inputs[1].setValue('secret')
+    await wrapper.find('input[type=checkbox]').setValue(true)
     await wrapper.find('form').trigger('submit')
     await new Promise((r) => setTimeout(r, 0))
     expect(wrapper.find('.login__error').text()).toContain('用户名或密码错误')

@@ -143,6 +143,24 @@ def _loop(interval_s: float, stop_event: threading.Event) -> None:
     if stop_event.wait(START_DELAY_S):
         return
     while not stop_event.is_set():
+        # 平台被后台禁用 / 插件被卸载时**一轮都不探**：这条巡检每轮要拿
+        # 每个号打一次带 tools 的真实请求，对一个已经下线的平台反复探测
+        # 只会刷日志、占出口配额。
+        availability = None
+        blocked = ""
+        try:
+            from admin.platform import availability as _availability
+
+            availability = _availability
+            blocked = _availability.reason("marvis")
+        except Exception:  # noqa: BLE001 - 判定失败就照旧巡检
+            blocked = ""
+        if blocked and availability is not None:
+            if availability.note_once("marvis", blocked):
+                logger.info("Marvis 工具风控巡检暂停：平台 %s（不打上游）", blocked)
+            if stop_event.wait(min(interval_s, 600.0)):
+                return
+            continue
         try:
             summary = probe_all_once()
             if summary["dirty"]:

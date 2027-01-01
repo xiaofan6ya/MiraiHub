@@ -94,9 +94,19 @@ def _initialize_platform_account(account_id, platform):
                 else:
                     raise RuntimeError(message)
             db.commit()
-    except Exception:
-        errors.append('余额刷新失败，可在账号页重试')
-        _log.exception('新增账号余额刷新失败 account_id=%s platform=%s', account_id, platform)
+    except Exception as exc:
+        # 凭证 / 鉴权类失败（缺 key、登录态过期）是**可预期的状态**：
+        # 它该落到下面的 `auth_required`（等你重新登录、不自动重试），
+        # 而不是打 ERROR + 堆栈、再把账号标成 failed 每次启动重撞一遍。
+        # 线上那两条「账户缺少 API Key」的 traceback 走的正是这条路径。
+        from admin.networking.upstream_errors import credential_failure_text
+
+        credential = credential_failure_text(exc)
+        if credential:
+            need_login = credential
+        else:
+            errors.append('余额刷新失败，可在账号页重试')
+            _log.exception('新增账号余额刷新失败 account_id=%s platform=%s', account_id, platform)
     if need_login:
         # 状态落 `auth_required`：`resume()` 不会自动重试（不拿死令牌反复撞上游），
         # 也不显示成 failed —— 用户重新登录后自然恢复。
@@ -106,9 +116,18 @@ def _initialize_platform_account(account_id, platform):
         return
     try:
         _initialize_models(account_id, platform)
-    except Exception:
+    except Exception as exc:
         errors.append('初始模型同步失败，可在模型页重试')
-        _log.exception('初始模型同步失败 account_id=%s platform=%s', account_id, platform)
+        # 上游 401/403 冒到模型同步这一层（例如被包成 502 再抛）同样是凭证问题：
+        # 一条 WARN 说明原因即可，堆栈留给真正的故障。
+        from admin.networking.upstream_errors import credential_failure_text
+
+        credential = credential_failure_text(exc)
+        if credential:
+            _log.warning('初始模型同步跳过 account_id=%s platform=%s：%s',
+                         account_id, platform, credential)
+        else:
+            _log.exception('初始模型同步失败 account_id=%s platform=%s', account_id, platform)
     if deferred is not None and not errors:
         # 状态留在 `queued`：下一次启动的 `resume()` 与平台自己的余额维护都会
         # 接着刷，不需要运维手动点。日志只留一行 WARNING，不进 traceback。
@@ -200,9 +219,15 @@ def _resource_worker():
                 # First-account initialization is independent of the slow reward
                 # queue. Preserve existing model toggles on subsequent imports.
                 _initialize_models(account_id, 'workbuddy')
-            except Exception:
+            except Exception as exc:
                 errors.append('初始模型同步失败，可在模型页重试')
-                _log.exception('初始模型同步失败 account_id=%s', account_id)
+                from admin.networking.upstream_errors import credential_failure_text
+
+                credential = credential_failure_text(exc)
+                if credential:
+                    _log.warning('初始模型同步跳过 account_id=%s：%s', account_id, credential)
+                else:
+                    _log.exception('初始模型同步失败 account_id=%s', account_id)
             _save_resource(account_id, 'failed' if errors else 'completed', errors)
         except Exception:
             _log.exception('新增账号资源初始化失败 account_id=%s', account_id)
@@ -357,8 +382,28 @@ def enqueue(account_id, name):
             raise
 
 
+def _platform_hold(platform) -> str:
+    """平台为什么不该在启动时被后台碰（空串 = 可以碰）。
+
+    走 `admin.platform.availability`：后台禁用 / 插件停用 / 插件已卸载
+    三者同一口径。读不到判定就按「可以碰」处理 —— 少刷一次余额比
+    「因为一次读库失败整池不初始化」轻得多。
+    """
+    try:
+        from admin.platform import availability
+
+        return availability.reason(platform)
+    except Exception:  # noqa: BLE001
+        return ''
+
+
 def resume():
     """Called once after database initialization; rewards are claimed idempotently."""
+    # **平台停用就先不碰它的号**：这些号刷新必然失败（凭证压根没导进来，
+    # 或者平台代码都已经卸载了）。以前一次重启会把整池账号排队刷一遍，
+    # 日志里就是几十条「余额刷新失败」+ traceback，把真问题盖住。
+    # 平台重新启用后这里自然又会把它们捡起来（状态没被改写，只是不排队）。
+    held = 0
     with SessionLocal() as db:
         rows = db.query(SystemSetting).filter(SystemSetting.key.like(_PREFIX + '%')).all()
         todo = []
@@ -374,6 +419,9 @@ def resume():
                 continue
             acc = db.query(Account).filter(Account.id == account_id, Account.status == 'active').first()
             if acc:
+                if _platform_hold(getattr(acc, 'platform', '')):
+                    held += 1
+                    continue
                 todo.append((acc.id, acc.name))
     for account_id, name in todo:
         enqueue(account_id, name)
@@ -391,12 +439,21 @@ def resume():
                     resource_todo.add(int(row.key[len(_RESOURCE_PREFIX):]))
             except (ValueError, TypeError, AttributeError):
                 pass
-        active = [a for a in db.query(Account).filter(Account.status == 'active').all()
-                  if a.id not in blocked_resources]
+        active = []
+        for acc in db.query(Account).filter(Account.status == 'active').all():
+            if acc.id in blocked_resources:
+                continue
+            if _platform_hold(getattr(acc, 'platform', '')):
+                held += 1
+                continue
+            active.append(acc)
         resource_todo.update(a.id for a in active if a.last_sync_at is None)
         if empty_models and active:
             resource_todo.add(active[0].id)
         resource_todo.intersection_update(a.id for a in active)
+    if held:
+        _log.info('启动资源初始化跳过 %d 个停用/未安装平台的账号（不打上游，平台恢复后自动补）',
+                  held)
     for account_id in resource_todo:
         enqueue_resources(account_id)
 

@@ -470,6 +470,20 @@ def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict
         # 对齐客户端 `onSession`：同一 uid/enterpriseId 只是 AT 刷新变化时，
         # 只更新心跳用的 token，不重跑 report。
         need_report = st is None or st.get("fp") != fp
+        # EdgeSync `device.online` 实时设备在线保活（官方服务端在线窗口约 60s）。
+        # 官方桌面端每 ~30s 向 `user:{uid}:devices` 发布加密心跳，仅靠 1 小时一次的
+        # HTTP sessions/heartbeat 会话会在 1~3 分钟内被上游撤销（Session has been revoked）。
+        # 这里走纯 HTTP `apisixPublishUrl` 发布，无需桌面端 / 原生 SDK / WebSocket 长驻线程。
+        try:
+            from admin.platform.workbuddy.core import edgesync_presence as _es
+            jwt_did = _dev.device_id_from_token({"accessToken": token}) or _dev.resolve(real_uid, full_auth)
+            if jwt_did and _es_ok():
+                _es.pool_beat(acc_id, token, real_uid, jwt_did,
+                              device_name=_dev.name_for(real_uid, full_auth) or "DESKTOP-WORKBUDDY",
+                              now=moment)
+        except Exception:                                      # noqa: BLE001
+            pass
+
         if st is not None and not need_report and st.get("next_at", 0) > moment:
             if st.get("token") != token:
                 _POOL_STATE[acc_id] = {**st, "token": token}
@@ -531,7 +545,17 @@ def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict
     for stale_id in list(_POOL_STATE.keys()):
         if stale_id not in seen_ids:
             _POOL_STATE.pop(stale_id, None)
+    if _es_ok():
+        try:
+            from admin.platform.workbuddy.core import edgesync_presence as _es
+            _es.pool_prune(seen_ids)
+        except Exception:                                      # noqa: BLE001
+            pass
     return stats
+
+
+def _es_ok() -> bool:
+    return os.getenv("ADMIN_WB_EDGESYNC", "1").strip().lower() not in _DISABLED + ("",)
 
 
 def _pool_main() -> None:

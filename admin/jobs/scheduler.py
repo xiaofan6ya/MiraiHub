@@ -860,6 +860,19 @@ def run_task(task: str, db, schedule: "Schedule | None" = None) -> dict:
                 "retry_after": max(1, POOL.waf.remaining()),
                 "summary": "出口保护期间暂停后台上游任务"}
 
+    # **平台不可用就当场停手**（后台禁用 / 插件停用 / 已卸载）。
+    #
+    # 以前这里什么都不问：任务照跑，每个号失败一次、每轮记一条 ERROR + 堆栈；
+    # 而 `ensure_platform_schedules` 只会「不再补种」，不会清掉已经存在的行，
+    # 于是停用的平台会永久占着调度轮次、持续刷错误 —— 正是「平台都禁用了还在
+    # 签到、还在探测、还一堆错误」。现在统一走 `availability`，跳过既不打上游，
+    # 也不写 ok=False。
+    blocked = _platform_blocked(schedule, db, task)
+    if blocked is not None:
+        platform, why = blocked
+        return {"task": task, "ok": True, "skipped": why, "platform": platform,
+                "summary": "平台 %s %s：本轮跳过（不打上游）" % (platform, why)}
+
     # Trae 的任务由它自己的模块声明（见 admin/trae/__init__.py）；
     # 这里先查平台注册的 runner，再查全局表 —— 平台专属优先，
     # 这样同名任务也能被平台覆盖。
@@ -879,36 +892,44 @@ def run_task(task: str, db, schedule: "Schedule | None" = None) -> dict:
 
 
 def _platform_disabled(platform: str) -> bool:
-    """该平台当前是否被**运行期禁用**（后台「网关禁用」开关）。
+    """该平台当前是否不能被后台碰（**运行期禁用 / 插件停用 / 已卸载**）。
 
-    读不到就当作没禁用：定时任务侧绝不能因为一次读库失败就整体停摆。
+    判定统一收到 `admin.platform.availability`：这里原先只读
+    `SystemSetting["gateway:disabled"]`，于是「插件被停用」和「插件已卸载」
+    两类平台照样按点跑任务、照点打上游。读不到就当作没禁用：定时任务侧
+    绝不能因为一次读库失败就整体停摆。
     """
     try:
-        from admin.platform import gateway_router
+        from admin.platform import availability
 
-        from admin.db import SessionLocal
-
-        with SessionLocal() as db:
-            disabled = gateway_router.disabled_map(db) or {}
+        return bool(availability.reason(platform))
     except Exception:  # noqa: BLE001
         return False
-    if not disabled:
-        return False
-    key = str(platform or "").strip().lower()
-    if key in {str(item).lower() for item in disabled}:
-        return True
-    # 任务可能绑在落库平台名（trae）而禁用表里是区级 id（trae-cn）：
-    # 按 storage 归一后再比一次。
+
+
+def _platform_blocked(schedule, db, task: str) -> "tuple[str, str] | None":
+    """(不可用平台, 原因)；平台可用时返回 None，顺手负责**只打一次**日志。
+
+    日志去重不是可选项：一轮 15 秒，一个停用平台可能挂着 4 个任务，
+    不去重就等于把原来的「ERROR 刷屏」换成「跳过刷屏」，问题照旧。
+    """
+    platform = _platform_of(schedule) if schedule is not None else ""
+    if not platform:
+        return None
     try:
-        from admin.platform import registry
+        from admin.platform import availability
 
-        for pid in disabled:
-            spec = registry.get(str(pid))
-            if spec is not None and str(spec.storage()).lower() == key:
-                return True
-    except Exception:  # noqa: BLE001
-        pass
-    return False
+        why = availability.reason(platform, db=db)
+        if not why:
+            availability.clear_note(platform)   # 恢复后重新武装，下次再坏还能报
+            return None
+        if availability.note_once(platform, why):
+            _logger.info("平台 %s %s：跳过它的定时任务（%s 等），不打上游",
+                         platform, why, task)
+        return platform, why
+    except Exception:  # noqa: BLE001 - 判定失败按可用处理（宁可多跑一次）
+        _logger.debug("平台可用性判定失败 platform=%s", platform, exc_info=True)
+        return None
 
 
 def _platform_runner(task: str, schedule):
@@ -2143,7 +2164,19 @@ def _run_one_body(s: Schedule, db, now: datetime):
         result = run_task(s.task, db, s)
         s.last_result = _dump_result(result)
     except Exception as e:  # 单个任务失败不影响调度循环
-        _logger.exception("定时任务失败 id=%s task=%s", s.id, s.task)
+        # 凭证 / 鉴权类失败是**可预期的状态**（号没导入 key、登录态过期），
+        # 不是崩溃：一条 WARN 就够，堆栈只会把真正的异常淹掉。
+        credential = ""
+        try:
+            from admin.networking.upstream_errors import credential_failure_text
+
+            credential = credential_failure_text(e)
+        except Exception:  # noqa: BLE001 - 判据不可用就照旧打堆栈，别再抛第二个错
+            credential = ""
+        if credential:
+            _logger.warning("定时任务未完成 id=%s task=%s：%s", s.id, s.task, credential)
+        else:
+            _logger.exception("定时任务失败 id=%s task=%s", s.id, s.task)
         # 任务内部可能把会话留在失败状态（如 IntegrityError），紧接着的 commit
         # 会抛 PendingRollbackError。先探一下：会话健康就保留任务已做的写入
         # （与原行为一致），坏了才回滚。
@@ -3010,6 +3043,9 @@ _TASK_SCHEDULE_META = {
     # 靠对账任务按「同账号 + 时间差 ≤120s」两边配对后补进 usage_logs。
     # 30 分钟一轮：扣费有几十秒延迟，太密没意义，太疏日志会长时间显示空积分。
     "dumate_reconcile": ("积分对账", 30),
+    # AutoClaw：积分到期 / 钱包快照与每日签到（2026-12-31 接入）。
+    # 签到每天一次；到期快照 6 小时一轮足够（积分有效期按天计）。
+    "autoclaw_refresh_credits": ("积分到期快照", 360),
 }
 
 #: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。
@@ -3070,6 +3106,8 @@ def _schedule_meta(task: str, label: str) -> tuple[str, int]:
         return f"新手任务领积分 · {label}", 1440
     if name.endswith("_activity"):
         return f"每日活跃对话 · {label}", 1440
+    if name.endswith("_refresh_credits"):
+        return f"积分到期快照 · {label}", 360
     if name.endswith("_ban_recheck"):
         return f"失效账号复检 · {label}", 120
     return f"{name} · {label}", 360
@@ -3126,6 +3164,67 @@ def ensure_schedule_titles(db) -> int:
     return fixed
 
 
+def _retired_as_duplicate(row) -> bool:
+    """这一行是不是被「重复任务合并」停用的（见 `_retire_duplicate_schedules`）。"""
+    try:
+        payload = json.loads(getattr(row, "last_result", "") or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("skipped") == "duplicate"
+
+
+def _retire_duplicate_schedules(db) -> list[str]:
+    """同一个 (平台, 任务) 有**多条同时启用**的行时，只留一条。
+
+    ## 为什么会重复
+
+    `seed_defaults`（按任务名去重）与 `ensure_platform_schedules`
+    （按 (任务, 平台) 去重）是两套口径。早于 `schedules.platform` 列的旧行
+    在迁移里被补成 `workbuddy` 之后，两边都认为自己「库里没有这条」——
+    于是同一个 `refresh_balances` 躺了两条、都 enabled，每小时各跑一遍。
+    线上实测是 8 对：余额、积分快照、模型同步、签到、成长任务、保活、成长计划
+    全部双跑，上游看到的请求量直接翻倍。
+
+    ## 保留哪一条
+
+    `(从没跑过, created_at, id)` 升序取第一条：
+
+      1. **跑过的优先** —— 从没跑过的那条是后补的种子行；
+      2. 都跑过就留**最早创建**的那条（原始种子，周期是人选过的）；
+      3. 再相同就留 id 小的。
+
+    其余置 `enabled=0`（不删：历史与「立即运行」入口都还在），
+    并写 `last_result.skipped="duplicate"` —— `ensure_platform_schedules`
+    见到这个标记就不会再自动启用它们，否则下一轮补种又把它们点亮，来回拉锯。
+    """
+    rows = db.query(Schedule).filter(Schedule.enabled == 1).all()
+    groups: dict[tuple, list] = {}
+    for row in rows:
+        key = (str(row.task or ""), str(row.platform or "").lower())
+        groups.setdefault(key, []).append(row)
+    retired: list[str] = []
+    now = datetime.utcnow()
+    for (task, _platform), items in groups.items():
+        if len(items) < 2:
+            continue
+        items.sort(key=lambda r: (r.last_run_at is None,
+                                  r.created_at or now,
+                                  r.id or 0))
+        keeper, dupes = items[0], items[1:]
+        for dupe in dupes:
+            dupe.enabled = 0
+            dupe.last_result = json.dumps(
+                {"ok": True, "skipped": "duplicate",
+                 "summary": "重复任务已停用：与 #%s 同平台同任务，保留那一条" % keeper.id},
+                ensure_ascii=False)[:2000]
+            retired.append("%s(%s) 停用 #%s → 保留 #%s"
+                           % (task, _platform or "-", dupe.id, keeper.id))
+    if retired:
+        db.commit()
+        _logger.info("重复定时任务已合并 %d 条：%s", len(retired), "；".join(retired))
+    return retired
+
+
 def ensure_platform_schedules(db, *, require_account: bool = False):
     """把**各平台**的签到 / 保活任务补进定时任务表（幂等）。
 
@@ -3164,21 +3263,25 @@ def ensure_platform_schedules(db, *, require_account: bool = False):
     activated = []
     now = datetime.utcnow()
     seen_storage = set()
-    # 被**运行期禁用**的平台不补种：补了也是白跑（`_platform_runner` 会跳过），
-    # 只会让任务列表多一堆永远「未执行」的行。
+    # 被**运行期禁用 / 插件停用 / 已卸载**的平台不补种：补了也是白跑
+    # （`run_task` 的平台闸会跳过），只会让任务列表多一堆永远「未执行」的行。
+    # 以前这里只读禁用开关，所以卸载掉的平台每次启动还会被补种一遍空跑任务。
+    availability = None
+    blocked_now: dict = {}
     try:
-        from admin.platform import gateway_router as _gw_router
+        from admin.platform import availability as _availability
 
-        disabled_ids = {str(item).lower() for item in (_gw_router.disabled_map(db) or {})}
-    except Exception:  # noqa: BLE001 - 读不到就当作没有禁用
-        disabled_ids = set()
+        availability = _availability
+        blocked_now = _availability.unavailable(db, refresh=True)
+    except Exception:  # noqa: BLE001 - 读不到就当作没有停用
+        blocked_now = {}
     for platform_id in registry.ids():
         spec = registry.get(platform_id)
         if spec is None or not spec.enabled:
             continue
         storage = str(spec.storage()).lower()
-        if disabled_ids and (str(platform_id).lower() in disabled_ids
-                             or storage in disabled_ids):
+        if (blocked_now and availability is not None
+                and availability.reason(platform_id, table=blocked_now)):
             continue
         # 同一 storage 的多个区只种一次（trae-cn / trae-intl 共用 runner）
         if storage in seen_storage:
@@ -3210,7 +3313,10 @@ def ensure_platform_schedules(db, *, require_account: bool = False):
                 # 只动 `enabled=0` 的行，绝不覆盖用户手动停用的（那种行无法区分，
                 # 所以只在 `enabled=0` 且 `last_run_at` 为空时启用 —— 从没跑过的
                 # 才是被 seed 置灰的，跑过又停用的是用户自己关的）。
-                if has_account and not exists.enabled and exists.last_run_at is None:
+                # 例外：被「重复任务合并」停用的行**永不自动启用**，
+                # 否则下一轮补种会把它点亮，和 `_retire_duplicate_schedules` 拉锯。
+                if (has_account and not exists.enabled and exists.last_run_at is None
+                        and not _retired_as_duplicate(exists)):
                     exists.enabled = 1
                     exists.next_run_at = now + timedelta(minutes=15)
                     activated.append("%s/%s" % (storage, name))
@@ -3241,6 +3347,12 @@ def ensure_platform_schedules(db, *, require_account: bool = False):
         _retire_superseded_schedules(db)
     except Exception:  # noqa: BLE001 - 停用旧任务失败不能挡住补种
         _logger.exception("停用被取代的定时任务失败")
+    # 同一 (平台, 任务) 的多条启用行只留一条：两套去重口径留下的历史双跑，
+    # 不合并的话每轮都会把同一件事做两遍（上游请求量直接翻倍）。
+    try:
+        _retire_duplicate_schedules(db)
+    except Exception:  # noqa: BLE001 - 合并失败不能挡住补种
+        _logger.exception("合并重复定时任务失败")
     return created
 
 

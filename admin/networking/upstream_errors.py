@@ -147,3 +147,62 @@ def refresh_dead_kind(message: str) -> str:
         if any(marker in text for marker in markers):
             return kind
     return 'unknown'
+
+
+#: 「凭证 / 鉴权」类失败的判据。
+#:
+#: 这类失败是**可预期的状态**（用户还没导入 key、登录态过期、站点吊销），
+#: 不是程序故障。后台每次重试都打一条 ERROR + 堆栈，只会把真正的异常淹掉 ——
+#: 线上就是这样：几十条 `UpstreamError: 账户缺少 API Key` 的 traceback
+#: 盖住了「某个平台真的挂了」那一行。
+_CREDENTIAL_KINDS = frozenset({
+    'auth', 'auth_required', 'unauthorized', 'forbidden', 'session_dead',
+    'invalid_credential', 'credential', 'token_invalid', 'login_required',
+})
+_CREDENTIAL_STATUSES = (401, 403)
+_CREDENTIAL_MARKERS = (
+    'api key', 'api_key', 'apikey', '缺少 api', '凭证', '重新登录', '请登录',
+    '未授权', 'token_invalid', 'invalid_token', 'invalid_grant',
+    'unauthorized', '登录态失效', '登录已失效', 'credential',
+)
+
+
+def credential_failure_text(exc, message: str | None = None) -> str:
+    """这次失败是不是「凭证 / 鉴权」类；是就返回一句可读原因，否则空串。
+
+    ## 为什么不按异常类型判
+
+    各平台错误类不统一：本模块的 `UpstreamError` 只有 `http_status`；
+    QuWork / Xingchi 等平台自带 `status` + `kind`；还有的只给一句话。
+    按属性 + 文案判定，调用方就不用逐个 `except` 各平台自己的类，
+    新平台接入也不会漏掉这条降噪路径。
+    """
+    text = str(message or '').strip()
+    if not text:
+        for attr in ('message', 'msg', 'detail'):
+            value = getattr(exc, attr, None)
+            if isinstance(value, str) and value.strip():
+                text = value.strip()
+                break
+        if not text:
+            text = str(exc or '').strip()
+    kind = str(getattr(exc, 'kind', '') or '').strip().lower()
+    if kind in _CREDENTIAL_KINDS:
+        return text or '凭证已失效，请重新登录'
+    status = getattr(exc, 'status', None)
+    if not status:
+        status = getattr(exc, 'http_status', None)
+    try:
+        if int(status or 0) in _CREDENTIAL_STATUSES:
+            return text or '上游拒绝鉴权，请重新登录'
+    except (TypeError, ValueError):
+        pass
+    lowered = text.lower()
+    if any(marker in lowered for marker in _CREDENTIAL_MARKERS):
+        return text or '凭证已失效，请重新登录'
+    # 12153 这类信封会带上 `HTTP 401` / `: 403` 字样但没走上面的 kind / 属性
+    # 分支（例如 FastAPI 把上游 401 包成 502 再抛出来）。只认独立的 401/403
+    # 数字词，`1401` 这种不会被误伤。
+    if re.search(r'\b(401|403)\b', text):
+        return text or '上游拒绝鉴权，请重新登录'
+    return ''

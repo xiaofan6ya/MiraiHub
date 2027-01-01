@@ -405,6 +405,7 @@ client = anthropic.Anthropic(base_url="http://127.0.0.1:8790", api_key="sk-你�
 | KroWork | `krowork` | 手机号验证码登录 |
 | AStudio | `astudio` | 讯飞 Astron Studio，OpenAI Responses 网关；手机号 + 短信验证码授权（极验滑块嵌在面板里，不开浏览器），浏览器授权作为兜底 |
 | 科搭 Codar | `codar` | SpeedAI 科搭，OpenAI + Claude 双协议 |
+| AutoClaw | `autoclaw` | 智谱 zwork 桌面端，Anthropic Messages 上游；凭证为 OSCrypt v10 密文（DPAPI），扫描本机或导入即可；网关转发前自动补齐上游要求的 `system` 首行与 `max_tokens>=10000` |
 
 接入新平台请读 [admin/platform/skill/SKILL.md](admin/platform/skill/SKILL.md)，
 **不要改 `admin/` 根目录的文件**。

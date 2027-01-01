@@ -1341,7 +1341,8 @@ def _failure_evidence(kind: str, body: str, status: int = 0) -> dict:
 
 def _client_error_payload(kind: str, body: str, status: int = 0, *,
                           tried_accounts: int = 0, tried_models: int = 0,
-                          anthropic: bool = False) -> tuple[int, dict]:
+                          anthropic: bool = False, model: str = "",
+                          tried_model_ids: list[str] | None = None) -> tuple[int, dict]:
     """上游错误 → 客户端错误体：**状态 / code / message 一律以上游为准**。
 
     以前这里把业务码统一压成 ``503 service_unavailable``，再用
@@ -1402,6 +1403,19 @@ def _client_error_payload(kind: str, body: str, status: int = 0, *,
     if raw:
         # 管理员排障入口：完整上游原文（含 code/message 之外的字段）。
         err["detail"] = raw
+    if model and kind in ("no_account", "model_rate", "model_block", "soft_rate"):
+        # 模型级冷却 / 号池为空时补一段可读诊断：到底是哪个模型触发了限额、
+        # 什么时候恢复、同平台还有哪些模型可直接调用。只读、失败静默。
+        try:
+            from admin.routing.model_diagnosis import diagnose_model
+            snap = diagnose_model(model, platforms=["workbuddy"])
+            if snap:
+                err["model"] = model
+                err["model_diagnostics"] = snap
+                if kind == "no_account" and snap.get("summary"):
+                    err["gateway_hint"] = hint + "；" + snap["summary"]
+        except Exception:  # noqa: BLE001 - 诊断失败不能掩盖原始错误
+            pass
     if anthropic:
         if up_status == 429:
             err["type"] = "rate_limit_error"
@@ -3506,7 +3520,7 @@ async def chat_completions(
                                     if rules is not None and rules.passes(r.status_code):
                                         if not delivered:
                                             _st, _payload = _client_error_payload(
-                                                kind, text, r.status_code)
+                                                kind, text, r.status_code, model=m)
                                             rejected = json.dumps(_payload, ensure_ascii=False)
                                             yield rejected if aggregate else f"data: {rejected}\n\n"
                                         return
@@ -3549,7 +3563,7 @@ async def chat_completions(
                                     # bare backend JSON here would turn a 400 into HTTP 200 SSE.
                                     if not delivered:
                                         _st, _payload = _client_error_payload(
-                                            kind, text, r.status_code)
+                                            kind, text, r.status_code, model=m)
                                         rejected = json.dumps(_payload, ensure_ascii=False)
                                         yield rejected if aggregate else f"data: {rejected}\n\n"
                                     return
@@ -3679,7 +3693,7 @@ async def chat_completions(
                                         continue
                                     # 不可重试：如实把错误交给客户端
                                     _st, _payload = _client_error_payload(
-                                        kind, text, r.status_code)
+                                        kind, text, r.status_code, model=m)
                                     if aggregate:
                                         yield json.dumps(_payload, ensure_ascii=False)
                                     else:
@@ -3909,7 +3923,8 @@ async def chat_completions(
                           error_kind=err_kind)
             _st, err_obj = _client_error_payload(
                 err_kind, last_err_msg, last_err_status,
-                tried_accounts=tried_accounts, tried_models=tried_models_n)
+                tried_accounts=tried_accounts, tried_models=tried_models_n,
+                model=final_model)
             if aggregate:
                 # 聚合模式：统一产出 JSON（调用方不是 SSE 客户端，
                 # 给它 data: 行只会让它 json.loads 失败）。
@@ -3959,7 +3974,8 @@ async def chat_completions(
         agg_out = chunk
     if not agg_out:
         _st, _payload = _client_error_payload(
-            "no_account", "", 0, tried_models=len(order))
+            "no_account", "", 0, tried_models=len(order),
+            model=(order[0] if order else ""))
         return JSONResponse(status_code=_st, content=_payload,
                             headers={"Retry-After": "3"} if _st == 503 else {})
     try:
@@ -4225,7 +4241,8 @@ async def responses_proxy(
             _st, _payload = _client_error_payload(
                 last_err_kind, last_err_msg, last_err_status,
                 tried_accounts=retry_budget.used,
-                tried_models=len(order) if order else 0)
+                tried_models=len(order) if order else 0,
+                model=resolved)
             return JSONResponse(status_code=_st, content=_payload)
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
@@ -4448,7 +4465,8 @@ async def responses_proxy(
             _st, _payload = _client_error_payload(
                 err_kind, last_err_msg, last_err_status,
                 tried_accounts=retry_budget.used,
-                tried_models=len(order) if order else 0)
+                tried_models=len(order) if order else 0,
+                model=final_model)
             yield f"data: {json.dumps({'type': 'error', **_payload}, ensure_ascii=False)}\n\n"
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
@@ -4730,7 +4748,8 @@ async def anthropic_messages(
             _st, _payload = _client_error_payload(
                 last_err_kind, last_err_msg, last_err_status,
                 tried_accounts=retry_budget.used,
-                tried_models=len(order) if order else 0, anthropic=True)
+                tried_models=len(order) if order else 0, anthropic=True,
+                model=resolved)
             return JSONResponse(status_code=_st, content=_payload)
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
@@ -4970,7 +4989,8 @@ async def anthropic_messages(
             _st, _payload = _client_error_payload(
                 err_kind, last_err_msg, last_err_status,
                 tried_accounts=retry_budget.used,
-                tried_models=len(order) if order else 0, anthropic=True)
+                tried_models=len(order) if order else 0, anthropic=True,
+                model=final_model)
             yield 'event: error\ndata: ' + json.dumps(_payload, ensure_ascii=False) + '\n\n'
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)

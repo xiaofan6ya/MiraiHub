@@ -38,6 +38,10 @@ BUILTIN = (
     #   qwenwork 千问办公——设备流授权 + COSY 签名，与 Qoder 同一套签名栈
     "admin.platform.dumate",
     "admin.platform.qwenwork",
+    # 2026-12-31：AutoClaw（智谱 zwork 桌面端）—— 直连模型网关，
+    # 上游是 Anthropic Messages 协议；凭证为 OSCrypt v10 密文（DPAPI），
+    # 只能扫描本机/导入，见 admin/platform/autoclaw/__init__.py
+    "admin.platform.autoclaw",
 )
 
 #: **主动停用**的平台：代码保留、账号数据保留，但不装配。

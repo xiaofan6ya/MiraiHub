@@ -12,6 +12,20 @@ import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Callable
 
+def _resolve(tree, *candidates):
+    """优先取新位置，其次老位置。
+
+    `admin.lifecycle` / `admin.scheduler` 这类模块后来被搬进了子包
+    （`admin/runtime/`、`admin/jobs/`），而本助手拿的是**文件路径**不是模块名，
+    重构一次就整体失效（表现是 setup 阶段 `FileNotFoundError`）。两处都认。
+    """
+    for relative in candidates:
+        candidate = tree / relative
+        if candidate.is_file():
+            return candidate
+    return tree / candidates[-1]
+
+
 def selected(target, tree, relative, names, **values):
     path = tree / relative
     raw = path.read_bytes()
@@ -102,7 +116,8 @@ class Runtime:
         module('admin.platform.xingchi.switch', disabled=lambda: False, enabled=lambda: True)
         logger = logging.getLogger('synthetic.startup-hook')
         logger.addHandler(logging.NullHandler())
-        self.lifecycle_module = selected(module('admin.lifecycle'), self.tree, 'admin/lifecycle.py', {
+        self.lifecycle_module = selected(module('admin.lifecycle'), self.tree,
+            _resolve(self.tree, 'admin/runtime/lifecycle.py', 'admin/lifecycle.py'), {
             'PHASE_STARTING', 'PHASE_READY', 'PHASE_DRAINING', 'PHASE_STOPPING',
             'PHASE_STOPPED', 'PHASE_FAILED', 'PHASES', 'RESUMABLE_ACTION', 'LEASE_KINDS',
             '_FINAL_PHASES', 'INSTANCE_ENV', 'LifecycleConflict', 'Lease',

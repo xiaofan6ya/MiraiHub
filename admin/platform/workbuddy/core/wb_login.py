@@ -378,6 +378,8 @@ class PhoneLoginSession:
     signin_ticket: str = ""
     #: Keycloak 侧中间态。
     kc_url: str = ""
+    kc_state: str = ""
+    kc_redir: str = ""
     broker_url: str = ""
     #: OneID 的 CSRF state（回传 code 时要用）。
     oneid_state: str = ""
@@ -781,16 +783,83 @@ def _envelope_data(obj: dict, step: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _start_signin_v2_session(sess: PhoneLoginSession) -> bool:
-    """开启新版 auth-v2 signin 的短信登录会话（2026-12 登录页改版后）。"""
+def _v2_device_id(sess: PhoneLoginSession) -> str:
+    """本次纯协议登录使用的网页设备号（会与签发的 JWT `device_id` 对齐）。"""
+    prof = sess.device_profile or {}
+    did = str(prof.get("deviceId") or "").strip().lower()
+    if not did:
+        did = str(uuid.uuid4()).lower()
+        if sess.device_profile is None:
+            sess.device_profile = {}
+        sess.device_profile["deviceId"] = did
+    return did
+
+
+def _v2_web_headers(sess: PhoneLoginSession, extra: dict | None = None) -> dict:
+    did = _v2_device_id(sess)
+    h = {
+        "X-Device-Id": did,
+        "X-Channel-Device-Id": did,
+        "X-Device-Name": urllib.parse.quote("Windows Chrome", safe=""),
+        "X-Client-Product": "workbuddy-web",
+        "X-Client-Platform": "windows",
+        "X-Domain": urllib.parse.urlparse(HOST).netloc,
+    }
+    h.update(extra or {})
+    return h
+
+
+def _ensure_kc_context(sess: PhoneLoginSession) -> bool:
+    """经 `/console/auth/login` 取得 Keycloak `kc_state` / `kc_redir`（只执行一次）。"""
+    if sess.kc_redir and sess.kc_state:
+        return True
+    if not sess.plugin_state:
+        return False
     try:
+        did = _v2_device_id(sess)
+        sess.client.cookies.set("wb_device_id", did, domain="www.workbuddy.cn")
+        r = sess.client.get(
+            f"{HOST}/console/auth/login",
+            params={"platform": "workbuddy", "state": sess.plugin_state,
+                    "domain": "www.workbuddy.cn"},
+            headers=sess._headers(_v2_web_headers(sess)),
+        )
+        loc = r.headers.get("location") or ""
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+        kc_state = (q.get("state") or [""])[0]
+        kc_redir = (q.get("redirect_uri") or [""])[0]
+        if kc_state and kc_redir:
+            sess.kc_url = urllib.parse.urljoin(HOST, loc)
+            sess.kc_state = kc_state
+            sess.kc_redir = kc_redir
+            return True
+    except Exception as exc:                                   # noqa: BLE001
+        _logger.warning("wb_login: 获取 Keycloak redirect_uri 失败：%s", exc)
+    return False
+
+
+def _start_signin_v2_session(sess: PhoneLoginSession) -> bool:
+    """开启新版 auth-v2 signin 的短信登录会话（2026-12 登录页改版后）。
+
+    对齐官方网页端：使用 `platform="web"` 并把 `redirect_uri` 指到 Keycloak
+    回调地址，后续 finalize 换 code → 绑 plugin state → loopGetToken →
+    switch/refresh 拿到桌面端同构的 `enterprise_switch` 长效会话。
+    """
+    try:
+        _ensure_kc_context(sess)
+        params = {"platform": "web"}
+        if sess.kc_redir:
+            params["redirect_uri"] = sess.kc_redir
+        did = _v2_device_id(sess)
+        sess.client.cookies.set("wb_device_id", did, domain="www.workbuddy.cn")
         r = sess.client.get(
             f"{SIGNIN_V2}/phone/login",
-            params={"platform": "workbuddy"},
+            params=params,
             # 官方 `device-report` 头提供器的白名单正则
             # `/auth-v2/realms/[^/]+/signin/[^/]+/login$` 精确命中这条路径：
             # 官方客户端在发起手机号登录时就上报 `X-Device-Id` 绑定设备。
-            headers=sess._headers({"Accept": "application/json"}, device=True),
+            headers=sess._headers(_v2_web_headers(sess, {"Accept": "application/json"}),
+                                  device=True),
         )
         obj = _upstream_json(r)
         state = str(obj.get("session_state") or "")
@@ -817,13 +886,23 @@ def start_login(*, prefer_v2: bool = True) -> PhoneLoginSession:
     try:
         from admin.invitation import current
         sess.invite_code = current()["invite_code"]
-        # 1) 设备授权 state
+        # 1) 设备授权 state（先铺 risk-context 与网页 wb_device_id Cookie，与官方网页一致）
         sess.device_nonce = uuid.uuid4().hex
+        if prefer_v2:
+            try:
+                did = _v2_device_id(sess)
+                sess.client.cookies.set("wb_device_id", did, domain="www.workbuddy.cn")
+                sess.client.post(
+                    f"{HOST}/console/auth/risk-context?platform=workbuddy", json={},
+                    headers=sess._headers(_v2_web_headers(
+                        sess, {"X-Device-Token": "web:-100004"})))
+            except Exception:                                  # noqa: BLE001
+                pass
         r = sess.client.post(
             f"{HOST}/v2/plugin/auth/state?platform=workbuddy", json={},
-            headers=sess._headers({"Content-Type": "application/json",
-                                   "X-Requested-With": "XMLHttpRequest",
-                                   "X-Domain": urllib.parse.urlparse(HOST).netloc},
+            headers=sess._headers({**_v2_web_headers(sess),
+                                   "Content-Type": "application/json",
+                                   "X-Requested-With": "XMLHttpRequest"},
                                   device=True, anonymous=True))
         data = _envelope_data(_upstream_json(r), "auth_state")
         sess.plugin_state = str(data.get("state") or "")
@@ -1322,7 +1401,7 @@ def _verify_sms_v2_locked(sess: PhoneLoginSession, code: str) -> dict:
     r = sess.client.post(
         f"{SIGNIN_V2}/phone/verify",
         json={"session_state": sess.signin_state, "phone": phone,
-              "sms_code": code},
+              "sms_code": code, "skip_enterprise": True},
         headers=sess._headers({"Content-Type": "application/json",
                                "Accept": "application/json"}))
     obj = _upstream_json(r)
@@ -1451,10 +1530,146 @@ def _finish_with_token(sess: PhoneLoginSession, token: dict) -> dict:
     return {"credential": built, "meta": check.meta, "raw_token": token}
 
 
+def _plugin_switch_and_refresh(sess: PhoneLoginSession, token: dict) -> dict:
+    """按官方桌面端顺序拿 `enterprise_switch` + `acr=0` 长效终票。
+
+    loopGetAccount / accounts → POST /v2/plugin/login/enterprise（个人版空 body）
+    → POST /v2/plugin/auth/token/refresh（带 X-Auth-Refresh-Source: plugin）。
+    任何一步失败都退回上一份可用 token，绝不把已登录成功的结果判死。
+    """
+    at = str(token.get("accessToken") or "")
+    rt = str(token.get("refreshToken") or "")
+    domain = urllib.parse.urlparse(HOST).netloc
+    base_h = {"Authorization": "Bearer " + at, "X-Domain": domain,
+              "User-Agent": "WorkBuddy/5.13.2"}
+    try:
+        sess.client.get(f"{HOST}/v2/plugin/login/account",
+                        params={"state": sess.plugin_state},
+                        headers=sess._headers(base_h))
+    except Exception:                                              # noqa: BLE001
+        pass
+    try:
+        sess.client.get(f"{HOST}/v2/plugin/accounts", headers=sess._headers(base_h))
+    except Exception:                                              # noqa: BLE001
+        pass
+    cur = token
+    try:
+        h_sw = dict(base_h, **{
+            "X-Refresh-Token": str(cur.get("refreshToken") or rt),
+            "Content-Type": "application/json",
+        })
+        r = sess.client.post(f"{HOST}/v2/plugin/login/enterprise", json={},
+                             headers=sess._headers(h_sw))
+        data = _envelope_data(_upstream_json(r), "switch_enterprise") if r.status_code == 200 else {}
+        if data.get("accessToken"):
+            cur = data
+    except Exception as exc:                                       # noqa: BLE001
+        _logger.debug("wb_login: switch_enterprise 异常（沿用原 token）：%s", exc)
+    try:
+        h_rf = dict(base_h, **{
+            "Authorization": "Bearer " + str(cur.get("accessToken") or at),
+            "X-Refresh-Token": str(cur.get("refreshToken") or rt),
+            "X-Auth-Refresh-Source": "plugin",
+            "Content-Type": "application/json",
+        })
+        r = sess.client.post(f"{HOST}/v2/plugin/auth/token/refresh", json={},
+                             headers=sess._headers(h_rf))
+        data = _envelope_data(_upstream_json(r), "token_refresh") if r.status_code == 200 else {}
+        if data.get("accessToken"):
+            cur = data
+    except Exception as exc:                                       # noqa: BLE001
+        _logger.debug("wb_login: token/refresh 异常（沿用 switch 结果）：%s", exc)
+    return cur
+
+
+def _finish_with_plugin_chain(sess: PhoneLoginSession, oneid_code: str) -> dict:
+    """finalize(response_type=code) → Keycloak 回调 → 绑定 plugin state → 换长效票。"""
+    did = _v2_device_id(sess)
+    _ensure_kc_context(sess)
+    r = sess.client.get(
+        f"{SIGNIN_V2}/finalize",
+        params={"ticket": oneid_code, "response_type": "code",
+                "session_state": sess.signin_state,
+                "redirect_uri": sess.kc_redir or (HOST + "/console/auth/login")},
+        headers=sess._headers({"Accept": "application/json"}))
+    obj = _upstream_json(r)
+    code = str(obj.get("code") or "")
+    if r.status_code >= 400 or not code:
+        msg = str(obj.get("error_description") or obj.get("message")
+                  or obj.get("error") or "换取登录授权码失败")
+        if obj.get("status") == "mfa_required" or "mfa" in msg.lower():
+            msg = "该账号需要二次验证，请改用「官方页授权（免验证码）」登录"
+        raise WbLoginError(msg, step="finalize", upstream=obj)
+    # 回调 Keycloak redirect_uri（带 kc_state，不是 plugin state）
+    cur = (f"{sess.kc_redir}?code={urllib.parse.quote(code)}"
+           f"&state={urllib.parse.quote(sess.kc_state)}")
+    for _ in range(MAX_HOPS):
+        r = sess.client.get(
+            cur, headers=sess._headers({"Accept": "text/html,*/*", "X-Domain": "www.workbuddy.cn"}))
+        loc = r.headers.get("location")
+        if r.status_code in (301, 302, 303, 307, 308) and loc:
+            cur = urllib.parse.urljoin(cur, loc)
+            continue
+        break
+    try:
+        sess.client.post(f"{HOST}/console/auth/sessions/report", content=b"",
+                         headers=sess._headers({"X-Domain": "www.workbuddy.cn"}))
+    except Exception:                                              # noqa: BLE001
+        pass
+    # 绑定 plugin_state
+    r = sess.client.get(
+        f"{HOST}/console/auth/login",
+        params={"platform": "workbuddy", "state": sess.plugin_state,
+                "domain": "www.workbuddy.cn"},
+        headers=sess._headers({"X-Domain": "www.workbuddy.cn"}))
+    loc = r.headers.get("location")
+    for _ in range(8):
+        if r.status_code not in (301, 302, 303, 307, 308) or not loc:
+            break
+        cur = urllib.parse.urljoin(HOST, loc)
+        r = sess.client.get(cur, headers=sess._headers({"X-Domain": "www.workbuddy.cn"}))
+        loc = r.headers.get("location")
+
+    token = None
+    for _ in range(15):
+        r = sess.client.get(
+            f"{HOST}/v2/plugin/auth/token",
+            params={"state": sess.plugin_state},
+            headers=sess._headers({"X-No-Authorization": "true",
+                                   "X-No-User-Id": "true",
+                                   "X-No-Enterprise-Id": "true",
+                                   "X-Domain": "www.workbuddy.cn"}, anonymous=True))
+        obj = _upstream_json(r)
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        if obj.get("code") == 0 and data.get("accessToken"):
+            token = data
+            break
+        time.sleep(1.0)
+    if not token:
+        raise WbLoginError("登录后未轮询到终端访问令牌", step="plugin_token")
+    token = _plugin_switch_and_refresh(sess, token)
+    at = str(token["accessToken"])
+    token["sessionState"] = str((_token_claims(at) or {}).get("sid") or "")
+    token.setdefault("domain", "www.workbuddy.cn")
+    # 凭证设备档案对齐 JWT device_id，保证登录后 report / EdgeSync / 心跳用同一台设备
+    jwt_did = str((_token_claims(at) or {}).get("device_id") or "").strip().lower()
+    prof = dict(sess.device_profile or {})
+    if jwt_did:
+        prof["deviceId"] = jwt_did
+    prof["deviceName"] = prof.get("deviceName") or "Windows Chrome"
+    sess.device_profile = prof
+    return _finish_with_token(sess, token)
+
+
 def _finish_with_signin_ticket(sess: PhoneLoginSession, ticket: str) -> dict:
-    """auth-v2 finalize（response_type=token）换 accessToken → 组装凭证。"""
+    """auth-v2 finalize 换票：优先走官方 plugin 绑链 + 长效换票；条件不满足回退 response_type=token。"""
     if not ticket:
         raise WbLoginError("上游未返回登录凭据（ticket）", step="finalize")
+    if sess.kc_redir or _ensure_kc_context(sess):
+        try:
+            return _finish_with_plugin_chain(sess, ticket)
+        except WbLoginError as exc:
+            _logger.warning("wb_login: plugin 长效链失败（%s），回退 response_type=token", exc)
     r = sess.client.get(
         f"{SIGNIN_V2}/finalize",
         params={"ticket": ticket, "response_type": "token",
@@ -1474,8 +1689,6 @@ def _finish_with_signin_ticket(sess: PhoneLoginSession, ticket: str) -> dict:
         "refreshExpiresIn": obj.get("refresh_expires_in") or 0,
         "tokenType": str(obj.get("token_type") or "Bearer"),
         "enterpriseId": str(obj.get("enterprise_id") or ""),
-        # 凭证的 sessionState 必须与 AT JWT 的 sid 一致（官方真机口径），
-        # 不能塞 auth-v2 登录中间态的 18 位 signin_state。
         "sessionState": str((_token_claims(obj.get("access_token")) or {}).get("sid")
                             or obj.get("session_state") or ""),
     }

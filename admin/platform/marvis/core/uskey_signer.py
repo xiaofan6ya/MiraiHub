@@ -364,10 +364,14 @@ def build_bus_info(*, openid: str, conversation_id: str = "",
                    response_id: str = "", scene: str = "",
                    model: str = "", nonce: str = "",
                    agent_tag: str = "") -> str:
-    """按上游口径拼 bus_info。**字段顺序不能改**（实测顺序敏感）。"""
+    """按上游口径拼 bus_info。**字段顺序不能改**（实测顺序敏感）。
+
+    2027-01-01 上游把签名原文改成官方引擎的**六段**（去掉 `marvisConversationID`），
+    七段签名一律判 `4100406 非法请求`。`conversation_id` 形参保留只为兼容调用方。
+    """
+    _ = conversation_id  # 六段签名不含它；请求头 Marvis-Conversation-ID 仍照发
     return (
         f"marvisAgentTag={agent_tag or _DEFAULTS['agent_tag']}"
-        f"&marvisConversationID={conversation_id}"
         f"&marvisResponseID={response_id}"
         f"&marvisScene={scene or _DEFAULTS['scene']}"
         f"&model={model or _DEFAULTS['model']}"

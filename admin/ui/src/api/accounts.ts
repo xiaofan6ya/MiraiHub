@@ -1043,6 +1043,9 @@ const FEATURES_BY_STORAGE: Record<string, Partial<AccountFeatures>> = {
    * POST 后严格回读正差额才算成功）。服务端 00:00 可能已经自动发过一次，
    * 所以按钮照开，点下去会如实告诉「今日已发」。 */
   dumate: { checkin: true },
+  /* AutoClaw：每日签到 = `/asset-operation/api/v2/checkin/*`（先查卡，
+   * 已签直接回 already_claimed；未签才 POST claim），点一次 = 幂等。 */
+  autoclaw: { checkin: true },
 }
 
 /** 按落库平台给能力（唯一判断点，页面里不再散落 if(platform==)。 */

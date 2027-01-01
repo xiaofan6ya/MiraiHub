@@ -68,6 +68,375 @@ MAX_ATTEMPTS = 3
 _TOOLS_CONTENT_BLOCK_UNTIL: dict[int, float] = {}
 TOOLS_CONTENT_BLOCK_COOLDOWN_S = 15 * 60
 
+#: 上游单次请求「工具数 > 2」时，对 `tools[].function.name` 的白名单。
+#:
+#: 2026-12-31 20:xx 实测（跨 8 账号 × 4 模型槽位 × 多轮复测）：
+#:   · 1–2 个工具：**任何名字**都 200；
+#:   · ≥3 个工具：名字必须全是官方客户端（MarvisAgent `collect_builtin_tools`）
+#:     里的那批名字，否则一律 4100406。官方名加后缀（`read_file_v2`）同样被拒；
+#:     大小写敏感；名字**不能重复**（重复官方名 3 个 -> 3000101）；
+#:   · 参数 schema / description 不校验：官方名 + 我们自己的参数实测 200。
+#: ⇒ 多工具请求只需把客户端工具名「借用」成官方名（发送前改写、响应映射回原名），
+#: 任何 harness 的自定义工具都能走原生 `tools` 通道，不必退回文本协议兜底。
+MARVIS_OFFICIAL_TOOLS: tuple[str, ...] = (
+    # —— 客户端内置工具（MarvisAgent `collect_builtin_tools` docstring 43 个）——
+    "read_file", "read_text", "write_file", "edit_file", "delete", "convert_file",
+    "shell_executor", "agent_browser", "use_skill", "refresh_skill_market",
+    "search_file", "search_chunk", "search_image", "analyze_image",
+    "fs_search_file", "fs_search_content", "python_executor", "ai_search",
+    "computer_search", "dispatch_task", "get_agent_profile", "declare_products",
+    "declare_op_cards", "query_card_evidences", "invoice_detection",
+    "invoice_parsing", "create_scheduled_task", "modify_scheduled_task",
+    "ask_user", "request_browser_login", "save_memory", "update_user_persona",
+    "get_user_persona", "get_location", "gui_grounder", "record_to_event",
+    "screen_record", "web_search", "web_fetch", "game_kb_search",
+    "create_custom_model", "marvis_browser", "show_browser_extension_inquiry_card",
+    # —— 20:15 直连上游三元组实测放行的额外白名单名（不在那 43 个 docstring 里）——
+    # 子智能体 / 任务族
+    "cancel_subagent", "create_task", "cancel_task", "get_task_status", "present_result",
+    # 记忆 / 历史 / 技能市场 / MCP / 项目
+    "recall_memory", "search_history", "skill_install", "skill_list_installed",
+    "market_skill_search", "search_skill", "list_mcp_tools", "invoke_mcp_tool",
+    "list_current_project", "browser_shell_executor", "agent_browser_management",
+)
+
+#: 上游单次请求「最多几个工具走原生 `tools` 通道」的历史记忆。
+#: 2026-12-31 18:xx 曾误判为「tools 数组长度 > 2 就 4100406」，20:xx 的对照实验
+#: 证明真实判据是**名字白名单**：≤2 个工具任意名可过，≥3 个必须全是官方名。
+#: 因此这里不再是「上限」，而是「超过它才需要做官方名映射」。
+MARVIS_UPSTREAM_TOOL_LIMIT = max(
+    1, int(os.getenv("MARVIS_UPSTREAM_TOOL_LIMIT") or 2))
+
+#: 是否启用「多工具按官方白名单借名」；默认**关闭**。
+#:
+#: 2027-01-01 凌晨事故：网关连续用「官方名 + 尾部空格」给 41 个 DSH 工具借名，
+#: 00:23–00:30 一共 13 条这样的请求之后，00:41 巡检发现**池里 8 个号全部**被上游
+#: 用 4100406 拦截 —— 连不带 tools 的纯文本 `hi` 也拒。而同一时间同一账号
+#: （624）官方客户端自己用另一份登录态却是正常的。这强烈指向：**用空白变体伪造
+#: 官方工具名被上游识别成违规客户端，账号票据被整体拉黑**。
+#: 所以借名不再是默认路径，多工具请求走「去 tools 的文本工具协议兜底」（客户端
+#: 拿到的仍是标准 tool_calls）。要恢复旧行为设 MARVIS_TOOL_ALIAS=1。
+MARVIS_TOOL_ALIAS_ENABLED = (
+    (os.getenv("MARVIS_TOOL_ALIAS") or "").strip().lower()
+    in frozenset({"1", "true", "on", "yes"}))
+
+
+#: 官方名可扩展的别名池：白名单名 + 尾部空格（实测「read_file 」「read_file\t」等
+#: 上游照样 200 —— 校验的是**去空白后的名字**，而模型把带空格的名字原样回传也能
+#: 可靠映射回原名）。这样单次请求能借的官方名从 59 个扩到几百个，才能覆盖
+#: 别的 harness 一次带入几十个自定义工具的场景（如 DSH 的 41 个）。
+def _tool_alias_pool() -> list[str]:
+    """别名池：先放纯官方名，再放「官方名 + 1/2/3 个空格」的扩展名。"""
+    pool: list[str] = list(MARVIS_OFFICIAL_TOOLS)
+    for pad in (" ", "  ", "   "):
+        pool.extend(name + pad for name in MARVIS_OFFICIAL_TOOLS)
+    return pool
+
+
+def _base_tool_name(name: str) -> str:
+    """工具名去掉首尾空白后的官方名（用于判断「这个名字算不算白名单」）。"""
+    return (name or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# 语义化借名（2026-12-31 20:40 修）
+# ---------------------------------------------------------------------------
+# 之前把客户端工具**按出现顺序**硬分配到官方名（subagent -> get_location、
+# read -> invoice_parsing）。实测模型会优先看**工具名**而不是 description：
+# 让它「读文件」，它看见有个叫 `read_text` 的就调了，可 `read_text` 其实被分配
+# 给了 ask_user_question，还原后变成 ask_user_question + file_path 参数 ——
+# 名字和参数对不上、工具调错。
+#
+# 所以必须**按语义**分配官方名：subagent -> dispatch_task、read -> read_file、
+# pwsh -> shell_executor … 让模型看到的工具名与它要做的事一致。语义匹配不上
+# 的工具再顺延到剩余官方名（靠 description 让模型认出来）。
+_TOOL_ALIAS_HINTS: dict[str, tuple[str, ...]] = {
+    "read": ("read_file", "read_text"),
+    "read_file": ("read_file",),
+    "read_text": ("read_text",),
+    "write": ("write_file",),
+    "write_file": ("write_file",),
+    "edit": ("edit_file",),
+    "edit_file": ("edit_file",),
+    "patch": ("edit_file", "write_file"),
+    "apply_patch": ("edit_file", "write_file"),
+    "pwsh": ("shell_executor",),
+    "shell": ("shell_executor",),
+    "bash": ("shell_executor",),
+    "exec": ("shell_executor",),
+    "command": ("shell_executor",),
+    "python": ("python_executor",),
+    "glob": ("fs_search_file", "search_file"),
+    "grep": ("fs_search_content", "search_chunk"),
+    "search": ("web_search", "search_file", "search_chunk"),
+    "web_search": ("web_search",),
+    "web_fetch": ("web_fetch",),
+    "fetch": ("web_fetch",),
+    "subagent": ("dispatch_task", "create_task", "get_agent_profile"),
+    "agent": ("dispatch_task", "get_agent_profile", "cancel_subagent"),
+    "delegate": ("dispatch_task",),
+    "dispatch": ("dispatch_task",),
+    "schedule": ("create_scheduled_task", "modify_scheduled_task"),
+    "skill": ("use_skill", "search_skill"),
+    "memory": ("save_memory", "recall_memory", "search_history"),
+    "history": ("search_history",),
+    "todo": ("create_task", "present_result"),
+    "goal": ("create_task", "get_task_status", "present_result"),
+    "job": ("get_task_status", "cancel_task"),
+    "task": ("create_task", "get_task_status", "cancel_task"),
+    "present": ("present_result",),
+    "image": ("analyze_image", "search_image"),
+    "screen": ("screen_record",),
+    "record": ("record_to_event", "screen_record"),
+    "browser": ("marvis_browser", "agent_browser", "agent_browser_management"),
+    "mcp": ("list_mcp_tools", "invoke_mcp_tool", "agent_browser_management"),
+    "plugin": ("list_mcp_tools", "invoke_mcp_tool", "agent_browser_management"),
+    "user": ("ask_user",),
+    "ask": ("ask_user",),
+    "message": ("ask_user", "dispatch_task"),
+    "send": ("ask_user", "dispatch_task"),
+    "delete": ("delete",),
+    "remove": ("delete",),
+    "convert": ("convert_file",),
+    "invoice": ("invoice_detection", "invoice_parsing"),
+    "location": ("get_location",),
+    "grounder": ("gui_grounder",),
+    "computer": ("computer_search", "gui_grounder"),
+    "project": ("list_current_project",),
+    "workspace": ("list_current_project",),
+    "cua": ("gui_grounder", "computer_search"),
+}
+
+
+def _score_alias_base(orig: str, desc: str, base: str) -> int:
+    """给「官方名 base」和「客户端工具 orig/desc」的语义贴合度打分。
+
+    只做**整词**匹配，避免子串误伤：之前 `read` 会命中 `create_scheduled_task`
+    里的 `read`（read 是 create 的子串），把 read 抢去当 scheduled_task。
+    同一工具命中多条提示词时只取**最贴切的那一条**，不叠加，避免
+    `send_message` 同时命中 send+message 把 dispatch_task 抢走。
+    """
+    o = (orig or "").lower().replace("-", "_")
+    d = (desc or "").lower()
+    o_tokens = {t for t in re.split(r"[^a-z0-9]+", o) if t}
+    b_tokens = set(base.split("_"))
+    score = 0
+    if o == base:
+        score += 1000
+    score += 50 * len(o_tokens & b_tokens)
+    if o and o in b_tokens:
+        score += 60
+    best_hint = 0
+    for kw, prefs in _TOOL_ALIAS_HINTS.items():
+        if kw in o_tokens and base in prefs:
+            best_hint = max(best_hint, 120 - 15 * prefs.index(base))
+    score += best_hint
+    for kw, prefs in _TOOL_ALIAS_HINTS.items():
+        if len(kw) >= 5 and kw in d and base in prefs:
+            score += 6 - min(3, prefs.index(base))
+    return score
+
+
+def _tool_desc_of(item: dict) -> tuple[str, str]:
+    fn = (item.get("function") or {}) if isinstance(item, dict) else {}
+    return (str(fn.get("name") or ""), str(fn.get("description") or ""))
+
+
+def _assign_alias_bases(tools: list, used: set[str]) -> dict[int, str]:
+    """全局最优（贪心边）把客户端工具分配给「尚未占用的官方名」。返回 {下标: 官方名}。"""
+    free = [b for b in MARVIS_OFFICIAL_TOOLS if b not in used]
+    edges: list[tuple[int, int, int]] = []
+    for i, item in enumerate(tools):
+        orig, desc = _tool_desc_of(item)
+        for j, base in enumerate(free):
+            s = _score_alias_base(orig, desc, base)
+            edges.append((s, i, j))
+    edges.sort(key=lambda e: (-e[0], e[1], e[2]))
+    assigned: dict[int, str] = {}
+    taken: set[int] = set()
+    for s, i, j in edges:
+        if i in assigned or j in taken:
+            continue
+        assigned[i] = free[j]
+        taken.add(j)
+    return assigned
+
+
+def _alias_tools_for_upstream(tools: list) -> tuple[list, dict[str, str]]:
+    """把客户端 tools 里非官方名改写成官方名（仅用于发给上游的请求体）。
+
+    规则（2026-12-31 20:45 语义优先 + 同名借空格）：
+      · 工具数 ≤ MARVIS_UPSTREAM_TOOL_LIMIT：原样透传，任何名字都行；
+      · 原名本身就是官方名且未被占用：保持不变；
+      · 其余工具按语义打分**从高分到低分**处理，**优先给语义最贴近的官方名**
+        （subagent → dispatch_task、read → read_file、pwsh → shell_executor）；
+      · 语义最贴近的官方名已被占用时，改用「同官方名 + 尾部空格」变体（实测上游
+        放行、模型也能原样回传），而不是顺延到不相干的名字（之前 send_message
+        被顺延成 declare_products，模型会按名字选错工具）；
+      · 同语义变体都用尽才顺延到其它官方名；
+      · 描述/参数 schema 原样保留，调用回来靠 reverse 表映射回客户端原名。
+    """
+    if not isinstance(tools, list) or not tools:
+        return tools, {}
+    if len(tools) <= MARVIS_UPSTREAM_TOOL_LIMIT:
+        return tools, {}
+    base_official = set(MARVIS_OFFICIAL_TOOLS)
+    official_order = list(MARVIS_OFFICIAL_TOOLS)
+    out: list = [dict(t) if isinstance(t, dict) else t for t in tools]
+    reverse: dict[str, str] = {}
+    used: set[str] = set()
+
+    # 1) 先让本身就是官方名的工具保持原名（不动）
+    pending: list[tuple[int, str, str]] = []
+    for i, item in enumerate(out):
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            continue
+        orig = str(fn.get("name") or "")
+        if orig in base_official and orig not in used:
+            used.add(orig)
+        else:
+            pending.append((i, orig, str(fn.get("description") or "")))
+
+    # 2) 待分配工具按「最佳语义得分」降序处理：高分工具先拿语义最贴近的名
+    #    语义分太低的（如 mirai_armor_mode / mirai_methods 这种官方名里没有对应
+    #    概念的）**不能**去占 read_file/shell_executor 这类常用名，否则模型按名字
+    #    选工具时会把它们当成读文件/执行命令 —— 改用冷门官方名（极少被模型选）。
+    NEUTRAL_BASES = (
+        "declare_op_cards", "query_card_evidences", "show_browser_extension_inquiry_card",
+        "screen_record", "record_to_event", "invoice_parsing", "invoice_detection",
+        "game_kb_search", "computer_search", "create_custom_model", "update_user_persona",
+        "declare_products", "get_location", "ask_user", "request_browser_login",
+        "browser_shell_executor", "agent_browser_management", "market_skill_search",
+        "skill_list_installed", "skill_install", "present_result", "cancel_subagent",
+        "list_current_project", "recall_memory", "search_history", "convert_file",
+        "operator_placeholder",
+    )
+    neutral_order = [b for b in NEUTRAL_BASES if b in base_official]
+    ranked_tools = []
+    for i, orig, desc in pending:
+        scored = sorted(
+            ((_score_alias_base(orig, desc, b), b, official_order.index(b))
+             for b in official_order),
+            key=lambda x: (-x[0], x[2]))
+        best_score = scored[0][0]
+        if best_score < 30 and neutral_order:
+            # 无语义信号：优先拿去占冷门官方名（分高者先得，避免常用名被误占）
+            neutral_scored = [(30 - 0.01 * k, b, official_order.index(b))
+                              for k, b in enumerate(neutral_order)]
+            merged = neutral_scored + scored
+            merged.sort(key=lambda x: (-x[0], x[2]))
+            scored = merged
+        ranked_tools.append((scored[0][0], i, orig, scored))
+    ranked_tools.sort(key=lambda x: (-x[0], x[1]))
+
+    def _variants(base: str):
+        yield base
+        for pad in (" ", "  ", "   "):
+            yield base + pad
+
+    for _best_score, i, orig, scored in ranked_tools:
+        fn = dict(out[i].get("function") or {})
+        target = ""
+        for sc, base, _idx in scored:
+            for cand in _variants(base):
+                if cand not in used:
+                    target = cand
+                    break
+            if target:
+                break
+        if not target:
+            # 理论上不会发生：所有官方名 × 4 变体都被占用
+            return tools, {}
+        used.add(target)
+        if target != orig:
+            fn["name"] = target
+            reverse[target] = orig
+        ni = dict(out[i])
+        ni["function"] = fn
+        out[i] = ni
+    return out, reverse
+
+
+def _restore_tool_name(name: str, reverse: dict[str, str]) -> str:
+    """把上游返回的工具名映射回客户端原名（没映射过就原样返回）。"""
+    if not name or not reverse:
+        return name or ""
+    return reverse.get(name, name)
+
+
+def _restore_tool_names_in_response(resp, reverse: dict[str, str]):
+    """把响应里 tool_calls 的官方名映射回客户端原名（非流式 dict / 流式 SSE bytes）。"""
+    if not reverse or resp is None:
+        return resp
+    if isinstance(resp, dict):
+        out = dict(resp)
+        choices = []
+        for ch in out.get("choices") or []:
+            if not isinstance(ch, dict):
+                choices.append(ch)
+                continue
+            nch = dict(ch)
+            msg = dict(nch.get("message") or {})
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list):
+                new_tcs = []
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        ntc = dict(tc)
+                        fn = ntc.get("function")
+                        if isinstance(fn, dict):
+                            nfn = dict(fn)
+                            nfn["name"] = _restore_tool_name(str(nfn.get("name") or ""), reverse)
+                            ntc["function"] = nfn
+                        new_tcs.append(ntc)
+                    else:
+                        new_tcs.append(tc)
+                msg["tool_calls"] = new_tcs
+            nch["message"] = msg
+            choices.append(nch)
+        out["choices"] = choices
+        return out
+    return resp
+
+
+def _restore_sse_chunk(chunk: bytes, reverse: dict[str, str]) -> bytes:
+    """流式 SSE 帧：只改写 `delta.tool_calls[].function.name`，其余字节原样。"""
+    if not reverse or not chunk:
+        return chunk
+    try:
+        text = chunk.decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return chunk
+    lines = text.splitlines(keepends=True)
+    changed = False
+    out_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("data:") and "tool_calls" in stripped:
+            payload = stripped[5:].strip()
+            if payload and payload != "[DONE]":
+                try:
+                    obj = json.loads(payload)
+                    for ch in obj.get("choices") or []:
+                        for tc in (ch.get("delta") or {}).get("tool_calls") or []:
+                            if isinstance(tc, dict):
+                                fn = tc.get("function")
+                                if isinstance(fn, dict) and fn.get("name"):
+                                    fn["name"] = _restore_tool_name(str(fn["name"]), reverse)
+                                    changed = True
+                    if changed:
+                        new_line = "data: " + json.dumps(obj, ensure_ascii=False) + (
+                            "\n\n" if line.endswith("\n\n") else "\n")
+                        out_lines.append(new_line)
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+        out_lines.append(line)
+    return "".join(out_lines).encode("utf-8") if changed else chunk
+
 #: DB 侧工具风控标记的读取缓存（秒）。选号是热路径，但带 tools 的请求本身
 #: 不多，15 秒的窗口足以把「每轮循环都查一次库」压成「每 15 秒一次」。
 _TOOLS_BLOCK_DB_TTL_S = 15
@@ -229,6 +598,223 @@ def _note_tools_call(account_id) -> None:
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
+#: 模型在「文本工具兜底」模式下偶尔不回 `<tool_call>{"name":...}</tool_call>`，
+#: 而是吐出它原生的 DSML 工具调用标记（实测 2026-12-31 17:38）：
+#:
+#:     <｜｜DSML｜｜ calls>
+#:     <｜｜DSML｜｜ invoke name="write">
+#:     <｜｜DSML｜｜ parameter name="file_path" string="true">E:\...\x.py</｜｜DSML｜｜ parameter>
+#:     </｜｜DSML｜｜ invoke>
+#:     </｜｜DSML｜｜ calls>
+#:
+#: 不解析就会整段泄漏进聊天正文、工具调用也不执行。下面同时兼容全角 `｜`(U+FF5C)
+#: 与半角 `|`。
+_DSML_BAR = "\uff5c|"  # 全角 ｜ 与半角 |
+_DSML_BARS = "[%s]{1,2}" % re.escape(_DSML_BAR)
+_DSML_CALLS_RE = re.compile(
+    r"<%sDSML%s\s*calls\s*>(.*?)</%sDSML%s\s*calls\s*>" % (_DSML_BARS, _DSML_BARS, _DSML_BARS, _DSML_BARS),
+    re.S)
+_DSML_INVOKE_RE = re.compile(
+    r"<%sDSML%s\s*invoke\s+name=\"([^\"]+)\"\s*>(.*?)</%sDSML%s\s*invoke\s*>"
+    % (_DSML_BARS, _DSML_BARS, _DSML_BARS, _DSML_BARS), re.S)
+_DSML_PARAM_RE = re.compile(
+    r"<%sDSML%s\s*parameter\s+name=\"([^\"]+)\"([^>]*)>(.*?)</%sDSML%s\s*parameter\s*>"
+    % (_DSML_BARS, _DSML_BARS, _DSML_BARS, _DSML_BARS), re.S)
+#: 清理残留的孤立 DSML 标签（没有配对块，比如只漏出一个闭合标签）。
+_DSML_TAG_RE = re.compile(
+    r"</?%sDSML%s[^>]*>?" % (_DSML_BARS, _DSML_BARS))
+
+
+def _parse_dsml_calls(text: str) -> tuple[str, list[dict]]:
+    """解析 DSML 原生工具调用块，返回 (去掉块后的文本, tool_calls 列表)。"""
+    calls: list[dict] = []
+    if not text or "DSML" not in text:
+        return text or "", calls
+    rest = text
+    for blk in _DSML_CALLS_RE.finditer(text):
+        block = blk.group(1)
+        for inv in _DSML_INVOKE_RE.finditer(block):
+            name = inv.group(1)
+            args: dict = {}
+            for pm in _DSML_PARAM_RE.finditer(inv.group(2)):
+                key = pm.group(1)
+                attrs = pm.group(2) or ""
+                val = pm.group(3)
+                if 'string="true"' in attrs:
+                    args[key] = val
+                    continue
+                v = val.strip()
+                try:
+                    args[key] = json.loads(v)
+                except Exception:  # noqa: BLE001
+                    args[key] = val
+            calls.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": name,
+                             "arguments": json.dumps(args, ensure_ascii=False)},
+                "_pos": blk.start(),
+            })
+        rest = rest.replace(blk.group(0), "", 1)
+    if "DSML" in rest:
+        # 只漏出闭合/开启标签、没有完整块的情况：直接清掉标签，避免污染正文。
+        rest = _DSML_TAG_RE.sub("", rest)
+    return rest.strip(), calls
+
+
+#: 标签属性：`key="value"` / `key='value'` / 裸 `key`。
+_ATTR_PAIR_RE = re.compile(
+    r"([A-Za-z_][\w.-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')|([A-Za-z_][\w.-]*)")
+#: `<tool_call>` 起始标签（可能带属性，也可能就是裸的 `<tool_call>`）。
+_TOOL_OPEN_RE = re.compile(r"<tool_call(\s+[^>]*?)?\s*>", re.S)
+
+
+def _attr_pairs(attrs_raw: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for pm in _ATTR_PAIR_RE.finditer(attrs_raw or ""):
+        key = pm.group(1) or pm.group(4)
+        val = pm.group(2) if pm.group(2) is not None else (
+            pm.group(3) if pm.group(3) is not None else "")
+        attrs[key] = val
+    return attrs
+
+
+def _tool_name_from_args(args: dict, tool_schemas: list[dict] | None) -> str:
+    """模型漏写工具名时，按**必填参数集合**回查它是哪个工具（2026-12-31 18:10 实测）。
+
+    那次模型输出了 `<tool_call>{"description": "...", "command": "...",
+    "workdir": "..."}</tool_call>` —— 参数齐全、就是漏了 `name`。拿着 tools 声明里的
+    schema 比对必填项：`{"description","command"}` 唯一命中 `pwsh`。
+    只在**恰好一个**工具命中时才敢自动补名；有歧义就不猜，避免调错工具。
+    """
+    if not tool_schemas or not isinstance(args, dict) or not args:
+        return ""
+    keys = set(args)
+    hits: list[str] = []
+    for t in tool_schemas:
+        fn = (t or {}).get("function") or {}
+        name = str(fn.get("name") or "")
+        if not name:
+            continue
+        params = fn.get("parameters") or {}
+        required = set(params.get("required") or [])
+        props = set((params.get("properties") or {}).keys())
+        if required and required <= keys and keys <= (props | required):
+            hits.append(name)
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _parse_json_tool_body(body: str, attrs: dict[str, str],
+                          tool_schemas: list[dict] | None) -> tuple[str, dict] | None:
+    """解析一个 `<tool_call>` 的正文/属性，返回 `(工具名, 参数字典)` 或 None。"""
+    body = (body or "").strip().strip("`").strip()
+    obj = None
+    if body:
+        try:
+            obj = json.loads(body)
+        except Exception:  # noqa: BLE001
+            obj = None
+    # 属性式：name 写在标签属性里（`<tool_call name="pwsh" command="x" ...>`）。
+    attr_name = attrs.pop("name", "") if attrs else ""
+    raw_args = attrs.pop("arguments", "") if attrs else ""
+    attr_args: dict = {}
+    if raw_args and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if isinstance(parsed, dict):
+            attr_args.update(parsed)
+    if attrs:
+        attr_args.update(attrs)
+    if attr_name:
+        # 属性式但正文不是完整 JSON（截断）：不伪造一次空参数调用。
+        if body and obj is None:
+            return None
+        args: dict = dict(attr_args)
+        if isinstance(obj, dict):
+            args.update(obj)
+        return attr_name, args
+    if not isinstance(obj, dict):
+        return None
+    name = str(obj.get("name") or obj.get("tool") or "")
+    args = obj.get("arguments", obj.get("parameters"))
+    if not name:
+        # 模型漏了 name：用工具声明的必填参数集合回查唯一命中的工具。
+        guessed = _tool_name_from_args(
+            obj if args is None else (args if isinstance(args, dict) else {}),
+            tool_schemas)
+        if not guessed:
+            return None
+        name = guessed
+    if args is None:
+        args = {k: v for k, v in obj.items() if k not in ("name", "tool")}
+    if not isinstance(args, dict):
+        try:
+            args = json.loads(args) if isinstance(args, str) else {}
+        except Exception:  # noqa: BLE001
+            args = {}
+    return str(name), args
+
+
+def _extract_text_tool_calls(text: str,
+                             tool_schemas: list[dict] | None = None) -> tuple[str, list[dict]]:
+    """从模型正文里解析 `<tool_call>` / DSML / 属性式标签，返回 (去掉标签的正文, tool_calls 列表)。
+
+    按**原文出现顺序**处理，保持多工具调用的先后。支持的形态（都是兜底模式下
+    模型实际吐出过的）：
+      1. 约定 JSON 式：`<tool_call>{"name": "foo", "arguments": {...}}</tool_call>`
+      2. DSML 原生：`<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="...">...`
+      3. 属性式 XML（2026-12-31 18:05 实测）：
+         `<tool_call name="pwsh" command="x" arguments=""></tool_call>`
+         `<tool_call name="pwsh">{"command": "..."}</tool_call>`
+      4. 漏写 name 的 JSON（2026-12-31 18:10 实测）：给了 `tool_schemas` 时按必填
+         参数集合回查唯一命中的工具名
+      5. 截断未闭合的 `<tool_call name="pwsh">{...}`：正文 JSON 完整就解析，
+         不完整就只把残片从正文里清掉（不伪造调用）。
+    """
+    calls: list[dict] = []
+    if not text:
+        return "", calls
+    # 先收 DSML 原生标记（模型兜底模式下的另一种输出形状）。
+    text, dsml_calls = _parse_dsml_calls(text)
+    calls.extend(dsml_calls)
+    if "<tool_call" not in text:
+        return text or "", calls
+    rest = text
+    spans: list[tuple[int, int]] = []
+    for m in _TOOL_OPEN_RE.finditer(text):
+        attrs_raw = (m.group(1) or "").strip()
+        attrs = _attr_pairs(attrs_raw) if attrs_raw else {}
+        tag_end = m.end()
+        close = text.find("</tool_call>", tag_end)
+        if close != -1:
+            body = text[tag_end:close]
+            seg_end = close + len("</tool_call>")
+        else:
+            # 截断未闭合：正文到文本末尾
+            body = text[tag_end:]
+            seg_end = len(text)
+        parsed = _parse_json_tool_body(body, dict(attrs), tool_schemas)
+        if parsed is None:
+            continue
+        name, args = parsed
+        calls.append({
+            "id": "call_" + uuid.uuid4().hex[:24],
+            "type": "function",
+            "function": {"name": str(name),
+                         "arguments": json.dumps(args, ensure_ascii=False)},
+            "_pos": m.start(),
+        })
+        spans.append((m.start(), seg_end))
+    # 按原文顺序排列（DSML 与 <tool_call> 混用时也保持先后）。
+    for c in calls:
+        c.pop("_pos", None)
+    # 从正文里删掉已解析的 <tool_call> 段；删除时从后往前避免位移错乱。
+    for start, end in sorted(spans, reverse=True):
+        rest = rest[:start] + rest[end:]
+    return rest.strip(), calls
+
 
 def _apply_text_tool_fallback(body: dict) -> None:
     """**就地**把 `tools` 声明转成普通 user 说明并移除 `tools` / `tool_choice`。
@@ -265,7 +851,6 @@ def _apply_text_tool_fallback(body: dict) -> None:
                     else fn.get("arguments", {}),
                 }, ensure_ascii=False))
             pre = m.get("content") or ""
-            txt = "\n".join(parts)
             nm = {k: v for k, v in m.items() if k not in ("tool_calls", "content")}
             nm["content"] = (str(pre) + "\n" if pre else "") + "".join(
                 "<tool_call>" + p + "</tool_call>\n" for p in parts)
@@ -276,7 +861,8 @@ def _apply_text_tool_fallback(body: dict) -> None:
     instr = (
         "\n\n[系统工具调用协议]\n你可以调用以下工具。需要调用工具时，只输出一个或多个 "
         "<tool_call>{\"name\": \"工具名\", \"arguments\": {参数JSON}}</tool_call> 标签，"
-        "不要输出多余解释；不需要调用工具时正常回答。\n可用工具列表：\n" + spec
+        "不要输出多余解释，也不要输出 DSML 或其它工具调用格式；不需要调用工具时正常回答。\n"
+        "可用工具列表：\n" + spec
     )
     # 附加到最后一条 user 消息尾部，避免新造 system 触发角色问题
     idx_last_user = -1
@@ -299,47 +885,6 @@ def _apply_text_tool_fallback(body: dict) -> None:
     body["_text_tool_fallback"] = True
 
 
-def _extract_text_tool_calls(text: str) -> tuple[str, list[dict]]:
-    """从模型正文里解析 `<tool_call>` 标签，返回 (去掉标签的正文, tool_calls 列表)。"""
-    calls: list[dict] = []
-    if not text or "<tool_call>" not in text:
-        return text or "", calls
-    rest = text
-    # 兼容 ```json 包裹但未闭合 </tool_call> 或裸 JSON 片段
-    matches = list(_TOOL_CALL_RE.finditer(text))
-    if not matches:
-        # 兜底：尝试找 <tool_call> 后到末尾/下一个标签的 JSON 对象
-        for m in re.finditer(r"<tool_call>(.*?)(?=<tool_call>|$)", text, re.S):
-            raw = m.group(1).strip().strip("`").strip()
-            try:
-                obj = json.loads(raw)
-            except Exception:  # noqa: BLE001
-                continue
-            matches.append(_FakeSpan(m.group(0), obj))  # type: ignore[arg-type]
-            break
-    for m in matches:
-        raw = m.group(1) if hasattr(m, "group") and not isinstance(m, tuple) else m[1]
-        if isinstance(raw, dict):
-            obj = raw
-        else:
-            try:
-                obj = json.loads(raw)
-            except Exception:  # noqa: BLE001
-                continue
-        if not isinstance(obj, dict) or not obj.get("name"):
-            continue
-        args = obj.get("arguments", obj.get("parameters", {}))
-        if not isinstance(args, str):
-            args = json.dumps(args, ensure_ascii=False)
-        calls.append({
-            "id": "call_" + uuid.uuid4().hex[:24],
-            "type": "function",
-            "function": {"name": str(obj["name"]), "arguments": args},
-        })
-        rest = rest.replace(m.group(0), "", 1)
-    return rest.strip(), calls
-
-
 class _FakeSpan:
     def __init__(self, full: str, obj: dict):
         self._full = full
@@ -349,7 +894,8 @@ class _FakeSpan:
         return self._full if idx == 0 else self._obj
 
 
-def _convert_nonstream_text_tools(resp: dict) -> dict:
+def _convert_nonstream_text_tools(resp: dict,
+                                  tool_schemas: list[dict] | None = None) -> dict:
     """把非流式响应里的 `<tool_call>` 正文转回标准 `message.tool_calls`。"""
     out = dict(resp)
     choices = []
@@ -360,11 +906,15 @@ def _convert_nonstream_text_tools(resp: dict) -> dict:
         nch = dict(ch)
         msg = dict(nch.get("message") or {})
         content = msg.get("content") or ""
-        clean_text, calls = _extract_text_tool_calls(str(content))
+        clean_text, calls = _extract_text_tool_calls(str(content), tool_schemas)
         if calls:
             msg["content"] = clean_text or None
             msg["tool_calls"] = calls
             nch["finish_reason"] = "tool_calls"
+        elif clean_text != str(content):
+            # 没有工具调用、但正文里漏出了孤立 DSML/工具标签：清理掉再回给客户端，
+            # 不能让 `<｜｜DSML｜｜ calls>` 之类的标记污染聊天正文。
+            msg["content"] = clean_text
         nch["message"] = msg
         choices.append(nch)
     out["choices"] = choices
@@ -2383,10 +2933,26 @@ def _prepare_body(body: dict, slot: str) -> dict:
             out.pop("response_format", None)
         else:
             out["response_format"] = shape
+    # 2027-01-01 上游新规（xuanyi883-sudo/magpie-marvis 0.2.101）：转发前**删除**
+    # `stream_options` —— 上游见到它会直接回 403 4100404 风控（社区同日实测）。
+    # 代价是流式响应不再带 usage 帧；原来这里会补 include_usage，现在整个去掉。
     if out.get("stream"):
-        opts = dict(out.get("stream_options") or {})
-        opts["include_usage"] = True
-        out["stream_options"] = opts
+        out.pop("stream_options", None)
+    # 多工具（> MARVIS_UPSTREAM_TOOL_LIMIT）时按官方白名单给工具名「借名」：
+    # 上游 2026-12-31 起对 ≥3 个 tools 的 `function.name` 做官方白名单校验，
+    # 非官方名一律 4100406；借名只改 name、不动 description/parameters，
+    # 响应侧再用 reverse 表映射回客户端原名（见 _restore_tool_name）。
+    tools_in = out.get("tools")
+    if isinstance(tools_in, list) and len(tools_in) > MARVIS_UPSTREAM_TOOL_LIMIT:
+        if MARVIS_TOOL_ALIAS_ENABLED:
+            aliased, reverse = _alias_tools_for_upstream(tools_in)
+            if reverse:
+                out["tools"] = aliased
+                out["_tool_name_reverse"] = reverse
+                logger.info(
+                    "Marvis 多工具借名 | count=%d 映射=%d（上游只认官方工具名，响应会映射回原名）",
+                    len(tools_in), len(reverse))
+        # 没启用借名 / 白名单用尽：留给 _attempt 走文本协议兜底
     return out
 
 
@@ -2961,7 +3527,8 @@ def _encode_body(body: dict) -> bytes:
     """
     try:
         payload = body
-        if "_text_tool_fallback" in body:
+        # 内部标记（`_text_tool_fallback` / `_tool_name_reverse`）绝不能发给上游。
+        if any(isinstance(k, str) and k.startswith("_") for k in body):
             payload = {k: v for k, v in body.items() if not k.startswith("_")}
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except Exception as exc:  # noqa: BLE001
@@ -3194,6 +3761,17 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     body_payload: bytes | None = None
     while attempts < MAX_ATTEMPTS:
         attempts += 1
+        # 前置判断：多工具（> MARVIS_UPSTREAM_TOOL_LIMIT）请求，上游 2026-12-31
+        # 起只认官方工具名。_prepare_body 已按白名单「借名」的（带 _tool_name_reverse）
+        # 正常走原生 tools 通道；借不到名的（别名关闭 / 白名单用尽）才退回文本兜底。
+        if (not body.get("_text_tool_fallback")
+                and len(body.get("tools") or []) > MARVIS_UPSTREAM_TOOL_LIMIT
+                and not body.get("_tool_name_reverse")):
+            logger.warning(
+                "Marvis 请求带 %d 个 tools，无法借到官方名，走文本工具兜底"
+                "（不发 tools 字段，不打脏账号）",
+                len(body.get("tools") or []))
+            pending_tools_fallback = True
         if pending_tools_fallback and body.get("tools"):
             logger.warning("Marvis 执行文本工具兜底（去 tools 字段重发，输出将还原为标准 tool_calls）")
             _apply_text_tool_fallback(body)
@@ -4234,6 +4812,11 @@ async def chat_completions(request: Request):
         return _fail(exc)
 
     text_tools_mode = bool(upstream_body.pop("_text_tool_fallback", False))
+    # 借名映射（上游官方名 -> 客户端原名）；_prepare_body 写入，响应侧用它还原。
+    tool_name_reverse = dict(upstream_body.pop("_tool_name_reverse", None) or {})
+    # 原始请求里的 tools 声明：兜底后 upstream_body 已经没有 `tools` 了，但解析
+    # 模型漏写 `name` 的 JSON 工具调用时要靠这份 schema 回查工具名。
+    tool_schemas = list((body or {}).get("tools") or [])
     if not wants_stream:
         usage = _usage_of(resp)
         # 非流式同样可能是「HTTP 200 + 错误体」：`_classify()` 只能按状态码判，
@@ -4254,7 +4837,9 @@ async def chat_completions(request: Request):
                 tool_pack.unpack_tool_calls_in_json(resp)
             except Exception:  # noqa: BLE001
                 logger.warning("Marvis tools 响应拆包失败", exc_info=True)
-        return JSONResponse(_convert_nonstream_text_tools(resp) if text_tools_mode else resp)
+        out_resp = _convert_nonstream_text_tools(resp, tool_schemas) if text_tools_mode else resp
+        out_resp = _restore_tool_names_in_response(out_resp, tool_name_reverse)
+        return JSONResponse(out_resp)
 
     async def generator():
         stats = {"ttfb_ms": 0, "total_ms": 0}
@@ -4288,7 +4873,7 @@ async def chat_completions(request: Request):
                             if c:
                                 text_parts.append(str(c))
                 full_text = "".join(text_parts)
-                clean_text, calls = _extract_text_tool_calls(full_text)
+                clean_text, calls = _extract_text_tool_calls(full_text, tool_schemas)
                 rid = str(state.get("id") or ("chatcmpl-" + uuid.uuid4().hex[:24]))
                 created = int(time.time())
 
@@ -4329,6 +4914,8 @@ async def chat_completions(request: Request):
                     # **转发的字节一个都不改**，只记账与收尾需要这些信息。
                     pending = _scan_stream(pending, chunk, state)
                     # 下游协议中继遇到错误会立即关闭本迭代器，先扫描才能保留失败状态。
+                    if tool_name_reverse:
+                        chunk = _restore_sse_chunk(chunk, tool_name_reverse)
                     yield chunk
             # EOF：最后一段可能没带换行（裸 `data: [DONE]`），`_scan_stream`
             # 只缓存不成行的尾巴、不判读 —— 补一个分隔符再扫一遍，否则 `done`

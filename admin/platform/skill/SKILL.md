@@ -69,6 +69,7 @@ description: 多平台网关的架构规范与接入指南。当需要新增一�
 | **接 KroWork**（Keycloak 30 分钟 id_token / 分 provider 端点前缀 / 槽位两层目录 / 管道取票） | [CASE-KROWORK.md](CASE-KROWORK.md) |
 | **接 QuWork**（DSH 二开 / 模型与账号双后端 / 每日签到 / 美元与分两种单位 / UA 被 WAF 回 405） | [CASE-QUWORK.md](CASE-QUWORK.md) |
 | **接 LobsterAI 有道龙虾**（DSH 二开 / 凭证在 SQLite / 上游恒流式 / 无领取式签到） | [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md) |
+| **接 AutoClaw 智谱**（OSCrypt v10 凭证 / Anthropic 上游 / `X-Authorization`+`X-Request-Model` / 406=未绑 MaaS） | [CASE-AUTOCLAW.md](CASE-AUTOCLAW.md) |
 | 追凭证存哪 | [NO-CREDENTIAL.md](NO-CREDENTIAL.md) — 追凭证四跳 |
 | 新平台接入 | [ONBOARDING.md](ONBOARDING.md) |
 | 任务/签到/保活 | [ACTIONS-AND-TASKS.md](ACTIONS-AND-TASKS.md) |
@@ -203,7 +204,10 @@ admin/platform/
 > `quwork`（DSH 二开客户端，模型网关 + 账号后端双链路，带每日签到 —— 见
 > [CASE-QUWORK.md](CASE-QUWORK.md)）·
 > `lobsterai`（有道龙虾，DSH 二开 + 凭证在 SQLite + 上游恒流式 —— 见
-> [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md)）。
+> [CASE-LOBSTERAI.md](CASE-LOBSTERAI.md)）·
+> `autoclaw`（智谱 zwork 桌面端，Anthropic Messages 上游 + OSCrypt v10 凭证，
+> 对话面凭证走 `X-Authorization`、模型走 `X-Request-Model` —— 见
+> [CASE-AUTOCLAW.md](CASE-AUTOCLAW.md)）。
 > 新增平台只改两处（新建目录 + `loader.BUILTIN` 一行），其余自动生效 ——
 > **管理接口也不再改 `admin/server.py`**：平台包声明 `mount_routers()`（普通接口）
 > 与 `root_routes()`（必须挂根路径的回调），框架在装配期遍历注册表统一挂载

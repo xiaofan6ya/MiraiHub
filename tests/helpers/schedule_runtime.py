@@ -21,6 +21,21 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, Callable, NamedTuple
 
 
+def _resolve(tree, *candidates):
+    """优先取新位置，其次老位置。
+
+    `admin.schedule_timing` / `admin.scheduler` / `admin.lifecycle` 这几个模块
+    后来被搬进了子包（`admin/jobs/`、`admin/runtime/`），而本助手拿的是**文件
+    路径**不是模块名，重构一次就整体失效（表现是 40 多个用例在 setup 阶段
+    `FileNotFoundError`）。两个位置都认，重构与本助手解耦。
+    """
+    for relative in candidates:
+        candidate = tree / relative
+        if candidate.is_file():
+            return candidate
+    return tree / candidates[-1]
+
+
 def install(tree):
     tree = Path(tree).resolve()
 
@@ -38,6 +53,12 @@ def install(tree):
     for name in ('admin', 'admin.routers', 'admin.platform',
                  'admin.platform.xingchi', 'admin.platform.xingchi.services'):
         module(name)
+    # `start_startup_catchup` 函数体里有 `from admin.platform.xingchi import switch`：
+    # 合成包的 `__path__` 是空的，不在这里补一个合成子模块就会
+    # `ImportError: cannot import name 'switch'`。沙箱语义 = 平台启用。
+    # （`startup_runtime.py` 早就这么做了，这份助手漏了 —— 结果是 4 个涉及
+    #  补跑排空的用例一直在 setup 阶段报 ImportError。）
+    module('admin.platform.xingchi.switch', disabled=lambda: False, enabled=lambda: True)
     settings = SimpleNamespace(KEEPALIVE_HOURS=[22])
     module('admin.config', settings=settings)
     module('admin.pool', POOL=SimpleNamespace(waf=SimpleNamespace(
@@ -74,14 +95,16 @@ def install(tree):
                      str(path), 'exec'), target.__dict__)
         return target
 
-    timing_path = tree / 'admin/schedule_timing.py'
+    timing_path = _resolve(tree, 'admin/jobs/schedule_timing.py',
+                           'admin/schedule_timing.py')
     spec = importlib.util.spec_from_file_location('admin.schedule_timing', timing_path)
     timing = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = timing
     setattr(sys.modules['admin'], 'schedule_timing', timing)
     spec.loader.exec_module(timing)
 
-    lifecycle = selected(module('admin.lifecycle'), 'admin/lifecycle.py', {
+    lifecycle = selected(module('admin.lifecycle'),
+                         _resolve(tree, 'admin/runtime/lifecycle.py', 'admin/lifecycle.py'), {
         'PHASE_STARTING', 'PHASE_READY', 'PHASE_DRAINING', 'PHASE_STOPPING',
         'PHASE_STOPPED', 'PHASE_FAILED', 'PHASES', 'RESUMABLE_ACTION', 'LEASE_KINDS',
         '_FINAL_PHASES', 'INSTANCE_ENV', 'LifecycleConflict', 'Lease',
@@ -91,7 +114,8 @@ def install(tree):
         logger=logging.getLogger('synthetic.lifecycle'))
     state = lifecycle.Lifecycle()
     lifecycle.get_lifecycle = lambda: state
-    scheduler = selected(module('admin.scheduler'), 'admin/scheduler.py', {
+    scheduler = selected(module('admin.scheduler'),
+                         _resolve(tree, 'admin/jobs/scheduler.py', 'admin/scheduler.py'), {
         '_next_task_run_at', '_run_one_body', '_tz_offset', '_next_keepalive_at',
         '_short_error', '_dump_result', '_slim_detail', '_RESULT_LIMIT', '_DETAIL_FIELDS'},
         required=True, datetime=datetime, timedelta=timedelta, json=json, settings=settings,

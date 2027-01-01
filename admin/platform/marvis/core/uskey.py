@@ -130,13 +130,19 @@ def new_identity() -> dict:
 
 def bus_info(*, agent_tag: str, conversation_id: str, response_id: str,
              scene: str, model: str, nonce: str, openid: str) -> str:
-    """bus_info 七字段**固定顺序**拼接。
+    """bus_info 六字段**固定顺序**拼接（对齐官方 MarvisEngine 模板）。
 
-    顺序或分隔符错一个字符，`F(bus_info)` 就错，整块 uskey 被上游拒掉。
-    这七项必须与 header / 请求体**一字不差**（model 取请求体原文）。
-    """
+    2027-01-01 上游改口径：签名原文从七段（含 `marvisConversationID`）改成
+    官方引擎的六段 —— `marvisAgentTag / marvisResponseID / marvisScene /
+    model / nonce / originOpenID`。顺序或分隔符错一个字符，`F(bus_info)` 就错，
+    整块 uskey 被上游拒掉；七段签名会被判 `4100406 非法请求`。
+
+    请求头仍然照常带 `Marvis-Conversation-ID`，只是不参与签名原文。
+    `conversation_id` 形参保留（调用方还在传），不再拼进签名原文。
+    （2027-01-01 实测：六段签名让 8 个账号全部从 4100406 变成 4100404，
+    说明签名门禁已通过。）"""
+    _ = conversation_id  # 仅兼容既有调用签名；上游六段不含它
     return ("marvisAgentTag=" + str(agent_tag) +
-            "&marvisConversationID=" + str(conversation_id) +
             "&marvisResponseID=" + str(response_id) +
             "&marvisScene=" + str(scene) +
             "&model=" + str(model) +

@@ -453,6 +453,16 @@ def _recheck_platform_auth(db, *, limit: int = 20) -> list[str]:
     from admin.platform.workbuddy import scoping as wb_scope
 
     restored: list[str] = []
+    # 平台已禁用 / 插件已卸载 / 未装配：它的号**不再探测**。
+    # 这一轮会给每个号打真实上游请求；对一个用户明确说「先不要了」的平台
+    # 反复探测，既刷日志又占出口。判定口径与定时任务侧完全一致。
+    try:
+        from admin.platform import availability
+
+        blocked = availability.unavailable(db)
+    except Exception:  # noqa: BLE001 - 判定失败就照旧复核
+        blocked = {}
+
     try:
         rows = (db.query(Account)
                 .filter(Account.status == "disabled", Account.cool_kind == "session_dead",
@@ -468,6 +478,11 @@ def _recheck_platform_auth(db, *, limit: int = 20) -> list[str]:
     for acc in rows:
         if checked >= limit:
             break
+        if blocked:
+            from admin.platform import availability as _availability
+
+            if _availability.reason(getattr(acc, "platform", ""), table=blocked):
+                continue      # 平台停用中：不探测、不改状态、不计退避
         if not (acc.last_err_msg or "").startswith(account_health.AUTH_FAIL_PREFIX):
             continue
         if _probe_wait_seconds(acc.id) > 0:

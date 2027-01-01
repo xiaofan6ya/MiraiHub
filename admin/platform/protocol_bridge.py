@@ -2182,6 +2182,8 @@ def openai_request_to_anthropic(body: dict) -> dict:
       * assistant 的 `tool_calls` → `tool_use` 块；
       * `tools[].function` → `tools[].input_schema`；
       * `max_tokens`：Anthropic **必填**，缺省 8192（OpenAI 客户端常不带）。
+        `max_completion_tokens` 是 OpenAI 官方别名（DSH 等新版客户端在用），
+        同样识别；否则上限会被静默压成 8192。
 
     ## messages 归一后为空必须报错（上游 400 的真实教训，2026-11-07）
 
@@ -2193,7 +2195,8 @@ def openai_request_to_anthropic(body: dict) -> dict:
     `tools` 归一后为空同理 —— 空数组上游也拒。
     """
     out = {"model": str(body.get("model") or ""),
-           "max_tokens": int(body.get("max_tokens") or 8192)}
+           "max_tokens": int(body.get("max_tokens")
+                             or body.get("max_completion_tokens") or 8192)}
     if body.get("temperature") is not None:
         out["temperature"] = body["temperature"]
     if body.get("top_p") is not None:

@@ -209,6 +209,14 @@ export interface ModelHealthItem {
   limited_accounts: number
   earliest_model_recovery: string | null
   limit_reasons: Record<string, number>
+  /**
+   * 按平台拆分的可用情况（后端 2026-12-31 起提供）。
+   *
+   * 为什么需要：`available_accounts` 是**跨平台累加**的。workbuddy 只有 1 个号、
+   * 触发上游 6004 日限流后，全局仍是 `143/143`，面板看起来完全健康 ——
+   * 实际那个平台已经 0 个号能接。分平台明细让「哪个平台没号了」可见。
+   */
+  by_platform?: Record<string, ModelHealthPlatform>
   requests: number
   successes: number
   failures: number
@@ -219,6 +227,16 @@ export interface ModelHealthItem {
   latency_ms: ModelPercentiles
   tps: ModelTpsStats
   latency_sample_count: number
+}
+
+/** 某个平台上的可用情况（`ModelHealthItem.by_platform` 的一项）。 */
+export interface ModelHealthPlatform {
+  free: boolean
+  eligible_accounts: number
+  available_accounts: number
+  limited_accounts: number
+  limit_reasons: Record<string, number>
+  earliest_model_recovery: string | null
 }
 
 export interface ModelHealthPayload {
@@ -479,6 +497,13 @@ export interface ModelRow extends Record<string, unknown> {
   requests: number
   availableAccounts: number | null
   eligibleAccounts: number | null
+  /**
+   * 已经没有可用号、但配置仍在的平台（冷却 / 额度耗尽）。
+   *
+   * 全局 `availableAccounts` 是跨平台累加，别处有号就把这里的问题盖住了；
+   * 这个字段专门把「某个平台已经 0 个号可用」摆到台面上。
+   */
+  exhaustedPlatforms: string[]
   note: string
   description: string
   tags: string[]
@@ -786,6 +811,12 @@ export function toModelRows(
     const enabledCount = refs.filter((ref) => ref.enabled).length
     const platformHealth =
       refs.map((ref) => healthMap.get(ref.upstreamId.toLowerCase())).find(Boolean) || null
+    // 哪个平台已经 0 个号能接这个模型（冷却中 / 额度耗尽）。
+    // 全局 `availableAccounts` 会把别处的可用号累加进来，这一层专门挑出问题平台。
+    const exhaustedPlatforms = Object.entries(platformHealth?.by_platform || {})
+      .filter(([, p]) => Number(p?.available_accounts) === 0
+        && Number(p?.eligible_accounts) > 0)
+      .map(([plat]) => plat)
     const multiplier = pickMultiplier(refs.map((ref) => ref.multiplier))
     const modelType = primary.modelType
 
@@ -823,6 +854,7 @@ export function toModelRows(
       requests: platformHealth ? Number(platformHealth.requests) || 0 : 0,
       availableAccounts: platformHealth ? Number(platformHealth.available_accounts) || 0 : null,
       eligibleAccounts: platformHealth ? Number(platformHealth.eligible_accounts) || 0 : null,
+      exhaustedPlatforms,
       note: text(group.find((item) => text(item.note))?.note) || '',
       description: text(primaryItem.description),
       tags: Array.from(new Set(group.flatMap((item) => (Array.isArray(item.tags) ? item.tags : [])))),

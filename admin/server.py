@@ -1038,26 +1038,44 @@ def _init_after_database_ready() -> dict:
         done.append("post_login")
     except Exception:  # noqa: BLE001
         logger.exception("恢复登录后自动任务失败（不影响服务启动）")
+    # 星驰（xingchi）的三条启动钩子：奖励补跑 / 余额维护 / 健康看门狗。
+    #
+    # 它们**必须再接一道平台可用性闸**：这三条以前只看平台自己的 `switch`
+    # （环境变量 + 标记文件），后台「禁用这个平台」对它们完全无效 —— 于是
+    # 平台早就禁用了，每次重启还是把池子里全部账号挨个扫一遍（线上是 61 个号
+    # × 签到 + 转盘，全部 need_login，还撞上站点 429，白跑两分钟）。
+    xingchi_blocked = ""
     try:
-        from admin.platform.xingchi.services import rewards as xrewards
-        if xrewards.start_startup_catchup():
-            done.append("xingchi_startup_catchup_queued")
-    except Exception:  # noqa: BLE001 - optional scheduling must not block readiness
-        logger.exception("安排星驰启动奖励补跑失败（不影响启动）")
-    try:
-        from admin.platform.xingchi.services import balance as xbalance
-        if xbalance.start():
-            done.append("xingchi_balance_maintenance_queued")
-    except Exception:  # noqa: BLE001 - optional maintenance must not block readiness
-        logger.exception("安排星驰余额维护失败（不影响启动）")
-    try:
-        # 星驰上游健康看门狗：分层探针（dns/tls/models/generate）+ 熔断。
-        # 它只读不写业务数据，失败也不该影响就绪，所以单独 try。
-        from admin.platform.xingchi.services import healthcheck as xhealth
-        if xhealth.start():
-            done.append("xingchi_health_watchdog")
-    except Exception:  # noqa: BLE001 - optional probe must not block readiness
-        logger.exception("启动星驰上游健康看门狗失败（不影响启动）")
+        from admin.platform import availability as _availability
+
+        xingchi_blocked = _availability.reason("xingchi", refresh=True)
+    except Exception:  # noqa: BLE001 - 判定失败就按可用处理，别挡住启动
+        xingchi_blocked = ""
+    if xingchi_blocked:
+        logger.info("星驰启动钩子全部跳过：平台 %s（不排队、不起线程、不打上游）",
+                    xingchi_blocked)
+        done.append("xingchi_skipped")
+    else:
+        try:
+            from admin.platform.xingchi.services import rewards as xrewards
+            if xrewards.start_startup_catchup():
+                done.append("xingchi_startup_catchup_queued")
+        except Exception:  # noqa: BLE001 - optional scheduling must not block readiness
+            logger.exception("安排星驰启动奖励补跑失败（不影响启动）")
+        try:
+            from admin.platform.xingchi.services import balance as xbalance
+            if xbalance.start():
+                done.append("xingchi_balance_maintenance_queued")
+        except Exception:  # noqa: BLE001 - optional maintenance must not block readiness
+            logger.exception("安排星驰余额维护失败（不影响启动）")
+        try:
+            # 星驰上游健康看门狗：分层探针（dns/tls/models/generate）+ 熔断。
+            # 它只读不写业务数据，失败也不该影响就绪，所以单独 try。
+            from admin.platform.xingchi.services import healthcheck as xhealth
+            if xhealth.start():
+                done.append("xingchi_health_watchdog")
+        except Exception:  # noqa: BLE001 - optional probe must not block readiness
+            logger.exception("启动星驰上游健康看门狗失败（不影响启动）")
     return {"steps": done}
 
 
@@ -2360,25 +2378,11 @@ def admin_index(request: Request):
             raise HTTPException(status_code=404)
         return FileResponse(login, headers=dict(_UI_HTML_HEADERS))
 
-    # 已登录 → 再过一道条款闸。未接受（或条款升了版本）就发门页，不发控制台。
-    # 这一层兜的是**所有绕过登录接口的路径**：桌面壳/安卓的 local_shell 免登令牌、
-    # 本机回环免登、X-Admin-Token 编程调用、以及升级前就已存在的旧会话 Cookie。
-    # 它和 `_login_sync` 里那道闸互不替代：一个管「新会话」，一个管「已有会话」。
-    from admin.access import terms as terms_mod
-    if not terms_mod.accepted_now():
-        from admin.routers.terms import render_gate_html
-
-        gate_html, csrf_to_set = render_gate_html(request)
-        gate = HTMLResponse(gate_html, headers=dict(_UI_HTML_HEADERS))
-        if csrf_to_set:
-            # 本机回环免登 / 桌面壳 / 安卓壳可能从来没有过 wb_csrf（它们不走
-            # 登录表单）。门页的双提交校验需要这个值，所以现发一枚并回写。
-            gate.set_cookie(
-                key=session_store.CSRF_COOKIE, value=csrf_to_set, httponly=False,
-                samesite="strict", secure=_is_https(request), path="/",
-                max_age=settings.JWT_EXPIRE_HOURS * 3600)
-        return gate
-
+    # 已登录但未同意条款：不再在服务端直接换成无脚本的静态门页，而是把整个
+    # SPA 发下去，由前端 `TermsGate` 调 `/api/terms/status` + `/api/terms/accept`
+    # 完成确认。原因：桌面 / 安卓壳的启动流程依赖页面脚本（WBMobile.initialize、
+    # 桌面桥接）就绪；服务端直接下发纯表单页时壳的启动覆盖层永远等不到初始化
+    # 完成，界面卡死在「正在加载工作台」。
     return FileResponse(ui_root / "index.html", headers=dict(_UI_HTML_HEADERS))
 
 

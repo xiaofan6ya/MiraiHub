@@ -152,6 +152,11 @@ LOGIN_TYPE = {"QC": "1", "WX": "2", "WXAPP": "2"}
 #: 上游换口径时改环境变量就能回退，不用动代码。
 LOGIN_TYPE_LLM = os.environ.get("MARVIS_LOGIN_TYPE_LLM") or "6"
 
+#: 模型网关的 `Ual-Access-Login-Appid` —— 官方引擎内嵌配置 `yybadaccess.login_appid`。
+#: 2027-01-01 对齐官方白名单（xuanyi883-sudo/magpie-marvis 0.2.99）：官方发
+#: `102033112`；网关于是从不发这头。`MARVIS_LOGIN_APPID` 可覆盖。
+LOGIN_APPID_DEFAULT = "102033112"
+
 
 def login_type_header(acct: dict) -> str:
     """`Ual-Access-Login-Type` 的取值：DB 里的登录方式 → 客户端实际发的数字。
@@ -1041,6 +1046,11 @@ def llm_headers(acct: dict, *, scene: str = "agent_chat",
         "Ual-Access-Openid": str(acct.get("openid") or ""),
         "Ual-Access-Access-Token": str(acct.get("access_token") or ""),
         "Ual-Access-Login-Type": LOGIN_TYPE_LLM,
+        # 2027-01-01 对齐官方引擎白名单（xuanyi883-sudo/magpie-marvis 0.2.99）：
+        # 官方内嵌配置 yybadaccess.login_appid = 102033112；缺这头时上游按
+        # 「未知客户端」处理。可被 MARVIS_LOGIN_APPID 覆盖。
+        "Ual-Access-Login-Appid": (os.environ.get("MARVIS_LOGIN_APPID") or "").strip()
+                                  or LOGIN_APPID_DEFAULT,
         "Ual-Access-Guid": ident.get("guid", str(acct.get("guid") or "")),
         "Marvis-AgentTag": agent_tag,
         "Marvis-Conversation-ID": conversation_id,
