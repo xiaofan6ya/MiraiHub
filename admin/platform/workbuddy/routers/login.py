@@ -148,6 +148,55 @@ def _verify_and_store(sess, code: str, db: Session, account_id: Optional[int] = 
     return _store_login_result(sess, result, db, account_id=account_id)
 
 
+def _align_credential_device(credential: str, uid: str, db: Session,
+                             sess_profile: dict | None = None) -> str:
+    """入库前把设备档案对齐：同一 uid 重登不换设备，档案与 JWT `device_id` 一致。
+
+    两条硬规则：
+      1 库里该 uid 已有设备档案 → 直接沿用，绝不每次登录换一台「新机器」；
+      2 若新 JWT 自带 `device_id` claim，则档案的 `deviceId` 必须与 JWT 一致
+        （`sessions/report` 用 `dev.resolve` 取 JWT `device_id`，档案若不同就会出现
+        「token 属于设备 A、上报头却写设备 B」而被上游撤会话）。
+    """
+    try:
+        import json as _json
+
+        from admin.platform.workbuddy.core import device_id as _devid
+
+        doc = _json.loads(credential or "{}")
+        auth = doc.get("auth")
+        if not isinstance(auth, dict):
+            return credential
+
+        old_prof: dict = {}
+        if uid and db is not None:
+            try:
+                row = (db.query(Account)
+                       .filter(Account.platform == "workbuddy", Account.uid == uid)
+                       .order_by(Account.id.asc()).first())
+                if row is not None:
+                    old_doc = _json.loads(row.auth_json or "{}")
+                    old_prof = _devid.profile_of(old_doc)
+            except Exception:                                      # noqa: BLE001
+                old_prof = {}
+
+        jwt_dev = _devid.device_id_from_token(doc)
+        # 优先级：JWT `device_id`（上游签发时真正绑定的设备）> 本次登录
+        # `/phone/login` 实际发出去的 `sess_profile`（登录请求与后续 report 必须同一台）
+        # > 库里旧档案。
+        base = dict(sess_profile or old_prof or {})
+        if jwt_dev and base.get("deviceId") != jwt_dev:
+            base["deviceId"] = jwt_dev
+            base["source"] = "jwt-bound"
+        if base.get("deviceId"):
+            _devid.write_profile(doc, base)
+        else:
+            _devid.ensure_profile(doc, uid=uid or "")
+        return _json.dumps(doc, ensure_ascii=False, indent=2)
+    except Exception:                                              # noqa: BLE001
+        return credential
+
+
 def _select_and_store(sess, index: int, db: Session, account_id: Optional[int] = None) -> dict:
     """用户在弹框里选好账号之后的收尾（与 `_verify_and_store` 同一套入库逻辑）。"""
     try:
@@ -158,6 +207,13 @@ def _select_and_store(sess, index: int, db: Session, account_id: Optional[int] =
 
 
 def _store_login_result(sess, result: dict, db: Session, account_id: Optional[int] = None) -> dict:
+    # 重登/新登都在发 token 前已用 sess.device_profile 发过登录请求，入库时
+    # 优先沿用库里该 uid 的旧档案（在 _align_credential_device 内判定）。
+    result = dict(result or {})
+    result["credential"] = _align_credential_device(
+        result.get("credential") or "",
+        wb_login.credential_uid(result.get("credential") or ""),
+        db, sess_profile=getattr(sess, "device_profile", None))
     out = _store_verified_credential(result["credential"], result["meta"] or {}, db,
                                      account_id=account_id)
     out["invitation"] = wb_login.try_bind_invitation(sess, result["credential"])
@@ -1161,7 +1217,6 @@ def join_verify(body: JoinIn, request: Request, db: Session = Depends(get_db)):
 #     所以服务端能独立拿到凭证，不必碰用户会话；
 #   * 全程不需要客户端：官方页面走完之后，凭证是靠 state 从服务端换的，
 #     不依赖那个 `workbuddy://` 私有协议回调。
-
 
 
 

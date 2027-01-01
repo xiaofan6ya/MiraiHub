@@ -787,7 +787,10 @@ def _start_signin_v2_session(sess: PhoneLoginSession) -> bool:
         r = sess.client.get(
             f"{SIGNIN_V2}/phone/login",
             params={"platform": "workbuddy"},
-            headers=sess._headers({"Accept": "application/json"}),
+            # 官方 `device-report` 头提供器的白名单正则
+            # `/auth-v2/realms/[^/]+/signin/[^/]+/login$` 精确命中这条路径：
+            # 官方客户端在发起手机号登录时就上报 `X-Device-Id` 绑定设备。
+            headers=sess._headers({"Accept": "application/json"}, device=True),
         )
         obj = _upstream_json(r)
         state = str(obj.get("session_state") or "")

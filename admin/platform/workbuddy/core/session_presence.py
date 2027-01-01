@@ -13,7 +13,8 @@
         Authorization: Bearer <accessToken>
         X-Domain: <auth.domain>            （有才发）
         X-Device-Id / X-Channel-Device-Id / X-Device-Name
-                                           （device-report 提供器注入第三条路径）
+                                           （device-report 提供器只注入 `report` 路径；
+                                            `heartbeat` 不在白名单里，绝不带这三条）
     请求体：**没有**（axios.post(url, undefined, config)）。
 
 ## 节奏与退避（逐条对齐客户端常量）
@@ -114,12 +115,14 @@ def _device_token_header() -> dict:
     return {}
 
 
-def _headers(token: str, domain: str = "", device: dict | None = None) -> dict:
+def _headers(token: str, domain: str = "", device: dict | None = None,
+             *, with_token: bool = False) -> dict:
     h = {"Authorization": "Bearer " + str(token), "Accept": "application/json",
          "User-Agent": "WorkBuddy/5.13.2"}
     if domain:
         h["X-Domain"] = "www.workbuddy.cn" if domain in ("", "copilot.tencent.com", "www.codebuddy.cn") else domain
-    h.update(_device_token_header())
+    if with_token:
+        h.update(_device_token_header())
     h.update(device or {})
     return h
 
@@ -153,14 +156,9 @@ def report(endpoint: str, token: str, *, uid: str = "", domain: str = "",
 
     value = dev.resolve(uid, auth)
     name = dev.name_for(uid, auth)
-    # 指纹里带上本次登录的 sessionState：同一进程内「退出重登 / 重新接力登录」
-    # 产生了新的会话，必须重新向服务端上报 sessions/report；同一会话的重复调用
-    # 才去重（避免重复上报刷量）。
-    sess_id = ""
-    if isinstance(auth, dict):
-        inner = auth.get("auth") if isinstance(auth.get("auth"), dict) else auth
-        sess_id = str(inner.get("sessionState") or "")
-    fp = fingerprint(value, name, uid, enterprise_id + ":" + sess_id)
+    # 客户端 `currentFingerprint` 只看 deviceId + deviceName + uid + enterpriseId，
+    # 不含 sessionState / accessToken —— 同设备同账号 token 刷新不需要重跑 report。
+    fp = fingerprint(value, name, uid, enterprise_id)
     with _lock:
         if fp in _reported:
             return {"ok": True, "skipped": "already-reported"}
@@ -170,7 +168,7 @@ def report(endpoint: str, token: str, *, uid: str = "", domain: str = "",
     device = dev.headers(uid, auth)
     try:
         with _client() as c:
-            r = c.post(url, headers=_headers(token, domain, device))
+            r = c.post(url, headers=_headers(token, domain, device, with_token=True))
         body = {}
         if r.content[:1] == b"{":
             try:
@@ -198,19 +196,23 @@ def report(endpoint: str, token: str, *, uid: str = "", domain: str = "",
 
 def heartbeat(endpoint: str, token: str, *, domain: str = "",
               uid: str = "", auth: dict | None = None) -> dict:
-    """一次设备会话心跳。返回 `{"ok", "status", "next_s", "disabled"}`。"""
+    """一次设备会话心跳。返回 `{"ok", "status", "next_s", "disabled"}`。
+
+    请求头严格对齐客户端 `SessionPresenceService.tick()`：只有 `Authorization`
+    和 `X-Domain`。客户端 `device-report` 头提供器的正则白名单不包含
+    `/sessions/heartbeat`，给它多发 `X-Device-Id` 属于非官方特征；若该设备号
+    再与签发会话绑定的设备不一致，还会直接触发上游撤会话。
+    """
     if not enabled():
         return {"ok": False, "skipped": "disabled"}
     token = (token or "").strip()
     if not token:
         return {"ok": False, "skipped": "no-token"}
 
-    from admin.platform.workbuddy.core import device_id as dev
-
     url = endpoint.rstrip("/") + _epb
     try:
         with _client() as c:
-            r = c.post(url, headers=_headers(token, domain, dev.headers(uid, auth)))
+            r = c.post(url, headers=_headers(token, domain))
         next_s = ""
         if r.content[:1] == b"{":
             try:
@@ -294,12 +296,20 @@ class HeartbeatLoop:
                 return
             try:
                 rep = report(self.endpoint, token, uid=uid, domain=domain, auth=auth)
+                if rep.get("status") == 401:
+                    # 会话已被上游撤销（客户端 401 → stopUntilNextLogin）：停表，
+                    # 不要拿死会话反复撞上游或触发额外刷新。
+                    _logger.info("wb_presence: %s 收到 report 401，停止心跳等待重新登录", name)
+                    return
                 if not rep.get("ok") and rep.get("status") in (404, 501):
                     delay = DISABLED_RETRY_S
                     continue
             except Exception:                                  # noqa: BLE001
                 pass
             hb = heartbeat(self.endpoint, token, domain=domain, uid=uid, auth=auth)
+            if hb.get("status") == 401:
+                _logger.info("wb_presence: %s 收到 heartbeat 401，停止心跳等待重新登录", name)
+                return
             if hb.get("disabled"):
                 delay = DISABLED_RETRY_S
                 failures = 0
@@ -374,7 +384,7 @@ POOL_TICK_S = 5.0
 def notify_credential_reported(auth_json: str, account: dict | None = None) -> dict:
     """导入 / 覆盖 / 手动重登拿到新凭证后，补一次 `sessions/report`。
 
-    幂等：同一 (设备指纹 + sessionState) 在本进程内只上报一次；失败不影响入库。
+    幂等：同一 (设备指纹) 在本进程内只上报一次；失败不影响入库。
     """
     if not enabled():
         return {"ok": False, "skipped": "disabled"}
@@ -437,23 +447,32 @@ def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict
         domain = str(auth.get("domain") or "")
         full_auth = {"auth": auth, "account": acct}
         ent_id = str(acct.get("enterpriseId") or auth.get("enterpriseId") or "")
-        sess_state = str(auth.get("sessionState") or "")
         from admin.platform.workbuddy.core import device_id as _dev
 
-        fp = fingerprint(_dev.resolve(str(uid or acct.get("uid") or "").strip(), full_auth),
-                         _dev.name_for(str(uid or acct.get("uid") or "").strip(), full_auth),
-                         str(uid or acct.get("uid") or "").strip(), ent_id + ":" + sess_state)
-        st = _POOL_STATE.get(acc_id)
-        need_report = st is None or st.get("fp") != fp
-        # 未到心跳时刻且凭证指纹没变才跳过；凭证一换（保活刷新 / 重登 / 覆盖导入）
-        # 必须立即重新上报新设备会话，不能干等上一轮 next_heartbeat_seconds。
-        if st is not None and not need_report and st.get("next_at", 0) > moment:
-            stats["skipped"] += 1
-            continue
-        token = str(auth.get("accessToken") or "").strip()
         real_uid = str(uid or acct.get("uid") or "").strip()
+        fp = fingerprint(_dev.resolve(real_uid, full_auth),
+                         _dev.name_for(real_uid, full_auth),
+                         real_uid, ent_id)
+        st = _POOL_STATE.get(acc_id)
+        token = str(auth.get("accessToken") or "").strip()
         if not token or not real_uid:
             _POOL_STATE.pop(acc_id, None)
+            continue
+
+        # 收到 401 后已停表的号：只有 token 或设备身份变了（重登 / 刷新出有效新会话）
+        # 才恢复调度；同一份死 token 不反复撞上游。
+        if st is not None and st.get("stopped"):
+            if st.get("fp") == fp and st.get("token") == token:
+                stats["skipped"] += 1
+                continue
+
+        # 对齐客户端 `onSession`：同一 uid/enterpriseId 只是 AT 刷新变化时，
+        # 只更新心跳用的 token，不重跑 report。
+        need_report = st is None or st.get("fp") != fp
+        if st is not None and not need_report and st.get("next_at", 0) > moment:
+            if st.get("token") != token:
+                _POOL_STATE[acc_id] = {**st, "token": token}
+            stats["skipped"] += 1
             continue
 
         if need_report:
@@ -462,15 +481,33 @@ def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict
             stats["reported"] += 1
             if rep.get("ok"):
                 stats["ok"] += 1
+            elif rep.get("status") in (401, 403):
+                _POOL_STATE[acc_id] = {
+                    "fp": fp, "token": token, "failures": 0,
+                    "stopped": True, "next_at": moment + MAX_BACKOFF_S,
+                }
+                stats["failed"] += 1
+                _logger.info("wb_presence: 心跳池暂停 uid=%s（report HTTP %s，等待重新登录）",
+                             real_uid[:8], rep.get("status"))
+                continue
             elif rep.get("status") in (404, 501):
                 _POOL_STATE[acc_id] = {
-                    "fp": fp, "failures": 0,
+                    "fp": fp, "token": token, "failures": 0,
                     "next_at": moment + DISABLED_RETRY_S,
                 }
                 continue
 
         hb = heartbeat(endpoint, token, domain=domain, uid=real_uid, auth=full_auth)
         stats["heartbeats"] += 1
+        if hb.get("status") in (401, 403):
+            _POOL_STATE[acc_id] = {
+                "fp": fp, "token": token, "failures": 0,
+                "stopped": True, "next_at": moment + MAX_BACKOFF_S,
+            }
+            stats["failed"] += 1
+            _logger.info("wb_presence: 心跳池暂停 uid=%s（heartbeat HTTP %s，等待重新登录）",
+                         real_uid[:8], hb.get("status"))
+            continue
         if hb.get("ok"):
             stats["ok"] += 1
             next_s = int(hb.get("next_s") or DEFAULT_HEARTBEAT_S)
@@ -483,7 +520,7 @@ def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict
             failures = prev_fail
             next_s = backoff_interval(prev_fail)
             stats["failed"] += 1
-        _POOL_STATE[acc_id] = {"fp": fp, "failures": failures,
+        _POOL_STATE[acc_id] = {"fp": fp, "token": token, "failures": failures,
                                "next_at": moment + next_s}
     for stale_id in list(_POOL_STATE.keys()):
         if stale_id not in seen_ids:

@@ -289,11 +289,16 @@ def test_presence_pool_ticks_and_uses_jwt_device(sqlite_env, monkeypatch):
     assert s3["reported"] == 0 and s3["heartbeats"] == 1
     assert len(calls["report"]) == 1
 
-    # 换发新 token（sessionState 变化）→ 重新 report
+    # 对齐客户端 onSession：同一身份只变 token/sessionState → 不重复 report；
+    # 设备号或 enterpriseId 变了才重新 report（见 test_issue225_revoke_fix.py）。
     cred2 = json.loads(json.dumps(cred))
     cred2["auth"]["sessionState"] = "new-sess-state"
     s4 = sp.pool_tick(now=now + 131, rows=[(2251, "u-hb", json.dumps(cred2))])
-    assert s4["reported"] == 1
+    assert s4["reported"] == 0
+    cred3 = json.loads(json.dumps(cred))
+    cred3["account"]["enterpriseId"] = "ent-changed"
+    s5 = sp.pool_tick(now=now + 132, rows=[(2251, "u-hb", json.dumps(cred3))])
+    assert s5["reported"] == 1
     sp._POOL_STATE.clear()
 
 

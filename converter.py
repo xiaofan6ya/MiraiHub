@@ -426,6 +426,11 @@ class CredentialManager:
     _INHERIT_FIELDS = (
         'sessionState', 'tokenType', 'domain', 'scope',
         'enterpriseId', 'expiresIn', 'refreshExpiresIn',
+        # 设备档案：上游 refresh 响应只回令牌字段，不继承这几项就会把
+        # `device` / `deviceId` / `qimei36` 洗掉，下次 AccountSession 构造时
+        # `ensure_profile` 会重新随机一台「新设备」并写回库 —— 表现为每刷新
+        # 一次就换一次设备身份，最终触发上游风控撤销整条会话。
+        'device', 'deviceId', 'deviceName', 'qimei36', 'umid', 'deviceSource',
     )
 
     def _refresh(self) -> dict:
@@ -508,7 +513,8 @@ class CredentialManager:
         # deadline. Still never let an empty/absent field erase a usable one.
         for name in self._INHERIT_FIELDS:
             if not new_auth.get(name) and auth.get(name):
-                new_auth[name] = auth[name]
+                import copy
+                new_auth[name] = copy.deepcopy(auth[name])
         try:
             self._validate_auth({'auth': new_auth})
         except CredentialError:
