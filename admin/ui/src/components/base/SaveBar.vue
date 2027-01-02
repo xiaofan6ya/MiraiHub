@@ -157,8 +157,16 @@ onBeforeUnmount(() => bind(false))
 }
 
 @media (max-width: 767px) {
+  /*
+   * 抬到移动端底部 TabBar 之上。
+   *
+   * TabBar 是 position:fixed、bottom:12px、height:64px、z-index:100；SaveBar 的
+   * z-index 只有 15。原来这里写 bottom:var(--sp-2)（8px），整条正好落在 TabBar
+   * 占位区里，于是「保存 / 导入成功」这类提示被胶囊盖住 —— 用户看到的是
+   * 「点了没反应」。12 + 64 + 12 留出视觉间隙。
+   */
   .mh-savebar {
-    bottom: var(--sp-2);
+    bottom: calc(88px + var(--wb-safe-bottom, env(safe-area-inset-bottom, 0px)));
     padding-left: var(--sp-3);
   }
 }

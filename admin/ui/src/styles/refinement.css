@@ -29,7 +29,11 @@ html:root[data-theme="dark"]{
 
    代价要知道：窄屏 NModal 是全屏的，浮岛会压在抽屉正文上（就是 12-01 那条
    「割裂感」）。要换回来的话，把下面这个值改回 900 即可 —— 只有这一处。 */
-html:root{--island-layer:2400;--r-card:17px;--r-lg:21px;--r-ctl:9px;--r-chip:6px;--side-w:240px;--topbar-h:68px;--content-pad:32px;--fs-h1:28px;--lh-h1:38px;--fs-display:48px;--lh-display:54px;--ease-spring:cubic-bezier(.22,1.12,.36,1);--dur-1:150ms;--dur-2:230ms;--dur-3:360ms}
+html:root{/* 浮岛层级：必须高过 naive-ui 的抽屉/弹层，否则「导入成功」这类提示会被压住。
+   naive-ui 的 zIndex 从 2000 起、每次打开组件 +1 并在页面内累计，长会话多开几次后
+   就会越过旧的 2400。取 9000：压过默认弹层，但仍低于刻意更高的 10010
+   （PlatformPicker / ThemeStudio 这两个主动设了 z-index 的浮层）。 */
+  --island-layer:9000;--r-card:17px;--r-lg:21px;--r-ctl:9px;--r-chip:6px;--side-w:240px;--topbar-h:68px;--content-pad:32px;--fs-h1:28px;--lh-h1:38px;--fs-display:48px;--lh-display:54px;--ease-spring:cubic-bezier(.22,1.12,.36,1);--dur-1:150ms;--dur-2:230ms;--dur-3:360ms}
 html:root,html:root[data-theme="light"],html:root[data-theme="dark"]{
   --brand-soft:color-mix(in srgb,var(--brand) 12%,transparent);--side-accent:var(--brand);--side-active-bg:color-mix(in srgb,var(--brand) 11%,transparent);--ring:color-mix(in srgb,var(--brand) 24%,transparent);--grad-brand:linear-gradient(145deg,var(--brand),color-mix(in srgb,var(--brand) 70%,#fff));--chart-1:var(--brand);
 }

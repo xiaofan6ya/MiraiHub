@@ -101,6 +101,21 @@ function go(group: GroupDef): void {
 const HOVER_INTENT_MS = 80
 let hoverTimer: ReturnType<typeof setTimeout> | null = null
 
+/**
+ * 本设备有没有「真正的悬停」。
+ *
+ * 触屏上 tap 会先补一发 `mouseenter`（部分内核还会补 `focus`），于是每点一下
+ * 侧栏都会**立刻**排一次 `prefetchPage()`，去下该分组的页面 chunk。这一下和
+ * 真正的 `click` 触发的路由导航抢带宽 —— 移动网络下就表现为「点了要等一下」、
+ * 「得点好几下才进去」，也就是反馈里说的「感觉线程阻塞」。
+ *
+ * 触屏没有悬停意图可言，所以这里直接关掉预取：导航本身会加载页面，预取在
+ * 触屏上只有副作用。
+ */
+const CAN_HOVER = typeof window !== 'undefined'
+  && typeof window.matchMedia === 'function'
+  && window.matchMedia('(hover: hover) and (pointer: fine)').matches
+
 function cancelHoverPrefetch(): void {
   if (hoverTimer) {
     clearTimeout(hoverTimer)
@@ -110,11 +125,13 @@ function cancelHoverPrefetch(): void {
 
 function prefetchGroup(group: GroupDef): void {
   cancelHoverPrefetch()
+  if (!CAN_HOVER) return
   void prefetchPage(groupEntry(group))
 }
 
 function hoverPrefetch(group: GroupDef): void {
   cancelHoverPrefetch()
+  if (!CAN_HOVER) return
   hoverTimer = setTimeout(() => {
     hoverTimer = null
     void prefetchPage(groupEntry(group))

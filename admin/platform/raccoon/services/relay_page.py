@@ -17,7 +17,7 @@ TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>小浣熊授权登录</title>
 <style>
   html, body {
@@ -27,13 +27,28 @@ TEMPLATE = r"""<!doctype html>
     color: #1f2328;
   }
   body { display: flex; flex-direction: column; align-items: center; }
+  /*
+   * 顶部安全区：壳（Android WebView / iOS）在状态栏下面画页面，header 不躲开就会
+   * 被状态栏压住 —— 表现为标题看不清、右上角关闭按钮点不动。viewport-fit=cover
+   * 让 env(safe-area-inset-top) 有值，这里把它一次性吃进 padding。
+   */
   header {
-    width: 100%; box-sizing: border-box; padding: 14px 18px;
+    width: 100%; box-sizing: border-box;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 18px 14px;
     background: #fff; border-bottom: 1px solid #e8eaed;
     display: flex; align-items: center; gap: 10px;
   }
-  header b { font-size: 14px; font-weight: 600; }
-  header span { color: #6b7280; font-size: 12px; }
+  header b { font-size: 14px; font-weight: 600; flex: none; }
+  header span { color: #6b7280; font-size: 12px; flex: 1 1 auto; min-width: 0; }
+  /* 关闭按钮独立成块并抬高触控区，避免与状态栏/标题抢位置。 */
+  #close {
+    flex: none; width: 32px; height: 32px; margin-left: 8px;
+    display: grid; place-items: center;
+    border: 1px solid #d5d9e0; border-radius: 50%;
+    background: #fff; color: #374151; font-size: 15px; line-height: 1;
+    cursor: pointer; -webkit-app-region: no-drag;
+  }
+  #close:active { background: #f3f4f6; }
   #stage {
     flex: 1 1 auto; width: 100%; max-width: 560px; margin: 14px auto;
     position: relative; background: #fff; border-radius: 12px;
@@ -72,6 +87,7 @@ TEMPLATE = r"""<!doctype html>
 <header>
   <b>商汤小浣熊 · 授权登录</b>
   <span>在下方页面登录并点「确认」，成功后会自动入池</span>
+  <button type="button" id="close" aria-label="关闭">×</button>
 </header>
 
 <div id="stage">
@@ -97,6 +113,24 @@ TEMPLATE = r"""<!doctype html>
   var SID = "__SID__", KEY = "__KEY__", STAGE = "__STAGE__";
   var $ = function (id) { return document.getElementById(id); };
   var submitted = false, claimed = false, order = 0, lastCred = null;
+
+  /*
+   * 关闭按钮：优先关掉本窗口（window.open 开出来的）。
+   * 若页面是被同窗口打开的（壳里 <a href> 跳转 / 直接访问），window.close()
+   * 会被浏览器静默拒绝 —— 这时退回到「返回上一页」，再不行就提示用户。
+   */
+  function closeSelf() {
+    try { window.close(); } catch (e) { /* 忽略 */ }
+    setTimeout(function () {
+      try {
+        if (window.opener || history.length <= 1) { history.back(); return; }
+        history.back();
+      } catch (e) { /* 忽略 */ }
+      setBar("授权页可以关掉了，回到控制台看看账号是否已入池。");
+    }, 120);
+  }
+  var closeBtn = $("close");
+  if (closeBtn) closeBtn.onclick = closeSelf;
 
   function setBar(text, kind) {
     var bar = $("bar");
