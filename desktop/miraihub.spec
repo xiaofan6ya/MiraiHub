@@ -52,7 +52,17 @@ if _plugins.is_dir():
               if p.is_dir() and (p / '__init__.py').is_file()]
 datas += collect_data_files('webview')
 datas += collect_data_files('tzdata')
+def _collect_curl_cffi():
+    """收集 curl_cffi 的子模块（FreeCode 传输层）；没装就跳过。"""
+    try:
+        return collect_submodules('curl_cffi')
+    except Exception:
+        print('  [size] 未安装 curl_cffi，跳过其子模块收集')
+        return []
+
+
 hidden = collect_submodules('admin') + collect_submodules('desktop')
+hidden += _collect_curl_cffi()
 hidden += ['uvicorn.logging', 'uvicorn.loops.asyncio', 'uvicorn.protocols.http.h11_impl',
            'uvicorn.lifespan.on', 'sqlalchemy.dialects.sqlite', 'sqlalchemy.dialects.mysql.pymysql',
            'converter', 'anthropic_adapter', 'responses_adapter', 'responses_projection',

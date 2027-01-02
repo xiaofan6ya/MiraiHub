@@ -101,7 +101,8 @@ class TestScan:
     def test_scan_lists_local_account(self, monkeypatch):
         monkeypatch.setattr(fa, "read_local_session",
                             lambda: {"refresh_token": "fc_rt_local", "identity": "idn"})
-        monkeypatch.setattr(fa, "installation_id_of", lambda: "h1_test")
+        monkeypatch.setattr(fa, "installation_id_of",
+                        lambda *a, **k: "h1_test")
         monkeypatch.setattr(fa, "expires_at_of", lambda data: 1893456000.0)
         monkeypatch.setattr(pg.paths, "existing_dirs", lambda: ["C:/x"])
         monkeypatch.setattr(pg.paths, "session_file", lambda: "C:/x/session.json")
@@ -113,7 +114,8 @@ class TestScan:
 
     def test_scan_without_login_has_empty_items(self, monkeypatch):
         monkeypatch.setattr(fa, "read_local_session", lambda: None)
-        monkeypatch.setattr(fa, "installation_id_of", lambda: "h1_test")
+        monkeypatch.setattr(fa, "installation_id_of",
+                        lambda *a, **k: "h1_test")
         monkeypatch.setattr(pg.paths, "existing_dirs", lambda: [])
         monkeypatch.setattr(pg.paths, "session_file", lambda: "C:/x/session.json")
         out = pg.FreecodeAccountOps().scan()
@@ -252,7 +254,8 @@ class TestReferralIntake:
         assert invite_service.referral_code({}) == ""
 
     def test_device_login_appends_ref(self, monkeypatch):
-        monkeypatch.setattr(fa, "installation_id_of", lambda: "h1_test")
+        monkeypatch.setattr(fa, "installation_id_of",
+                        lambda *a, **k: "h1_test")
         monkeypatch.setattr(fa, "_new_identity", lambda installation_id: "identity")
         monkeypatch.setattr(fa.protocol, "new_private_jwk", lambda: {"kty": "EC"})
         monkeypatch.setattr(fa.client, "device_code", lambda **kw: {
@@ -269,7 +272,8 @@ class TestReferralIntake:
         fa._PENDING.pop("dc-ref-test", None)
 
     def test_device_login_ignores_invalid_ref(self, monkeypatch):
-        monkeypatch.setattr(fa, "installation_id_of", lambda: "h1_test")
+        monkeypatch.setattr(fa, "installation_id_of",
+                        lambda *a, **k: "h1_test")
         monkeypatch.setattr(fa, "_new_identity", lambda installation_id: "identity")
         monkeypatch.setattr(fa.protocol, "new_private_jwk", lambda: {"kty": "EC"})
         monkeypatch.setattr(fa.client, "device_code", lambda **kw: {

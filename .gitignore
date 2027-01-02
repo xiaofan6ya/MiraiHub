@@ -502,6 +502,18 @@ wb-runtime-check-*/
 !tests/test_force_exit_shutdown.py
 !tests/test_wps_lingxi_catalog.py
 # FreeCode 模型 ID 命名 + 设备码授权（2026-12-28 全协议化）的回归用例
+# FreeCode 客户端形态对齐 + thinking/流式修复回归（2026-12-29）
+!tests/test_freecode_thinking.py
+!tests/test_freecode_stream_fix.py
+!tests/test_freecode_parity.py
+!tests/test_freecode_identity.py
+!tests/test_freecode_client_version.py
+!tests/test_freecode_attestation.py
+!tests/test_freecode_admission_error.py
+!tests/test_freecode_conversation_guard.py
+!tests/test_freecode_responses_tool.py
+!tests/test_freecode_cloudflare_waf.py
+# FreeCode v2.0.0 网页通道/设备码/账号画像回归（main 保留）
 !tests/test_freecode_model_naming.py
 !tests/test_freecode_device_flow.py
 !tests/test_freecode_client_gate.py

@@ -38,16 +38,17 @@ def _clean_pending():
 @pytest.fixture
 def device_env(monkeypatch):
     """把上游、机器身份、落盘回写全部关在内存里。"""
-    monkeypatch.setattr(fa, "installation_id_of", lambda: "h1_test")
+    monkeypatch.setattr(fa, "installation_id_of",
+                        lambda seed="": "h1_test")
     monkeypatch.setattr(fa, "_new_identity", lambda installation_id: "identity")
     monkeypatch.setattr(fa.protocol, "new_private_jwk", lambda: {"kty": "EC",
                                                                "crv": "P-256", "d": "x"})
     monkeypatch.setattr(fa, "_sync_app_session", lambda *a, **kw: None)
     monkeypatch.setattr(fa, "credential_from_local",
-                        lambda refresh_token, jwk: {"refresh_token": refresh_token,
-                                                    "dpop_jwk": jwk,
-                                                    "installation_id": "h1_test",
-                                                    "identity": "identity"})
+                        lambda refresh_token, jwk, **kw: {"refresh_token": refresh_token,
+                                                          "dpop_jwk": jwk,
+                                                          "installation_id": "h1_test",
+                                                          "identity": "identity"})
     monkeypatch.setattr(fa, "adopt_profile", lambda db, account, data=None: account)
     monkeypatch.setattr(fa, "load", lambda account: {})
     monkeypatch.setattr(fa, "save", lambda db, account, data: None)

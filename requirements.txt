@@ -1,6 +1,11 @@
 fastapi
 uvicorn[standard]
 httpx
+# FreeCode 上游传输层：curl_cffi（BoringSSL + Chromium TLS 指纹）。
+# 上游在 TLS 握手阶段就拦截 OpenSSL 1.1.1k 的 ClientHello，httpx 连不上；
+# 换 curl_cffi 后 1~2.5 秒拿到 HTTP 响应。缺它不会崩（transport.py 会降级并告警），
+# 但 FreeCode 通道会全量 403/超时。
+curl_cffi>=0.17,<0.18
 # 管理后台（多账号反代 + API Key 网关）
 sqlalchemy>=2.0
 pymysql

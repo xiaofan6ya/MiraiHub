@@ -29,6 +29,7 @@ import logging
 import secrets
 import threading
 import time
+import uuid
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -121,8 +122,18 @@ def account_key_of(account: Account) -> str:
 
 
 def _new_identity(installation_id: str) -> str:
+    """按 installation id 派生机器身份（= 一台设备一个身份）。
+
+    客户端的 `x-freecode-machine-identity` 来自**本机硬件**，所以同一台机器
+    上的所有账号共享一个身份、不同的机器互不相同。服务端没有真机，于是用
+    installation id 作种子确定性派生 —— 语义与客户端一致：
+    同 installation → 同身份，不同 installation → 不同身份。
+
+    ⚠️ 旧实现没传 seed，导致**所有账号共用同一个身份**（上游眼里是一台
+    机器），与 `core/protocol.py: machine_identity()` 的文档自相矛盾。
+    """
     try:
-        return protocol.machine_identity()
+        return protocol.machine_identity(seed=installation_id)
     except Exception:  # noqa: BLE001 - 取不到就留空，头里不带
         logger.warning("FreeCode 机器身份生成失败，本次不带 machine-identity", exc_info=True)
         return ""
@@ -315,8 +326,36 @@ def read_local_session() -> dict | None:
     return {"refresh_token": refresh_token, "dpop_jwk": jwk}
 
 
-def installation_id_of() -> str:
-    """本机 installation id（客户端安装时生成，头里必须带）。"""
+def installation_id_of(seed: str = "") -> str:
+    """installation id（`x-freecode-installation` 头）。
+
+    ## 客户端的语义
+
+    客户端的 installation id 是**每台机器一个**：安装时生成
+    `h1_<64 位小写 hex>`，持久化在 `installation.json` 里，之后不变
+    （客户端的校验正则 `INSTALLATION_ID=/^h1_[a-f0-9]{64}$/`）。
+
+    ## 云端为什么要按账号派生
+
+    云端没有「一台机器」的概念 —— 每个 FreeCode 账号背后都是**一台不同的
+    桌面机**（导入的登录态来自各自的本机安装；设备码登录也应当像一台新机器）。
+    所以这里按账号派生：
+
+      * 同一账号 → 恒得同一个 id（与客户端「安装后不变」一致）；
+      * 不同账号 → 互不相同（= 不同设备）。
+
+    ## 为什么不能全服一个
+
+    上游按 `x-freecode-installation` + `x-freecode-machine-identity` 归因设备。
+    全服共用一个 id 意味着「几十个号在它眼里是同一台机器」—— 这是
+    「一个号出事、整批一起 403」的直接成因（与 `core/protocol.py`
+    `machine_identity()` 的文档说的是同一件事）。
+
+    ## 格式
+
+    严格按客户端的 `h1_` + **64 位**小写 hex。旧实现只给 32 位，
+    与客户端正则不匹配（上游按格式判断时会当成非法值）。
+    """
     try:
         path = paths.installation_file()
         if path.exists():
@@ -324,18 +363,37 @@ def installation_id_of() -> str:
             value = str((data or {}).get("installationId") or "")
             if value:
                 return value
-    except Exception:  # noqa: BLE001 - 缺了就用稳定的本地值兜底
+    except Exception:  # noqa: BLE001 - 缺了就用派生值兜底
         logger.debug("读 freecode installation.json 失败", exc_info=True)
-    return "h1_" + hashlib.sha256(("miraihub:freecode:%s" % paths.home()).encode()).hexdigest()[:32]
+    material = str(seed or "").strip() or "default"
+    digest = hashlib.sha256(
+        ("miraihub:freecode:%s" % material).encode("utf-8")).hexdigest()
+    return "h1_" + digest
 
 
-def credential_from_local(refresh_token: str, jwk: dict) -> dict:
-    installation_id = installation_id_of()
+def credential_from_local(refresh_token: str, jwk: dict, *,
+                          installation_id: str = "") -> dict:
+    """组装一份账号凭证。
+
+    ## installation_id 的取值优先级
+
+    1. **显式传入的**（设备码登录时 `pending["installation_id"]` —— 那个 id 在
+       `start_device_login` 里生成，并**已经用于** `/api/auth/device/code` 与
+       `/api/auth/oauth2/token` 两次请求的头。凭证里必须沿用同一个值，
+       否则「设备码阶段用的设备」和「之后推理用的设备」不是同一台，
+       上游的设备归因会断裂）。
+    2. 客户端真实的 `installation.json`（本机导入场景 —— 客户端用它登录，
+       云端也必须用它，才与客户端在这台机器上的身份一致）。
+    3. 按 refresh_token 派生（兜底，保证每个账号至少是「一台不同的机器」）。
+    """
+    install = str(installation_id or "").strip()
+    if not install:
+        install = installation_id_of(seed=str(refresh_token or ""))
     return {
         "refresh_token": str(refresh_token),
         "dpop_jwk": jwk,
-        "installation_id": installation_id,
-        "identity": _new_identity(installation_id),
+        "installation_id": install,
+        "identity": _new_identity(install),
         "issued_at": time.time(),
     }
 
@@ -574,7 +632,9 @@ def start_device_login(invite=None, *, db=None, prefer_local: bool = False,
             return local
 
     ref = invite_service.referral_code(invite)
-    installation_id = installation_id_of()
+    # 每次设备码登录 = 一台「新机器」：installation id 按 device code 派生，
+    # 登录完成后随凭证一起落库，之后这个账号恒定用它。
+    installation_id = installation_id_of(seed="device:%s" % uuid.uuid4().hex)
     identity = _new_identity(installation_id)
     jwk = protocol.new_private_jwk()
     payload = client.device_code(installation_id=installation_id, identity=identity,
