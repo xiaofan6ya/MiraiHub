@@ -30,6 +30,8 @@ BUILTIN = (
     "admin.platform.mobileclaw",
     "admin.platform.quwork",
     "admin.platform.xingchi",
+    # Optional outbound policy. It has no PlatformSpec of its own.
+    "admin.platform.xingchi_privacy",
     "admin.platform.lobsterai",
     # 2026-12-24：Bohrium 已改为**插件**（zip 安装到 plugins/bohrium），不再随仓库发布，
     # 所以这里不再登记它 —— 由 `_packages()` 从插件目录发现。
@@ -212,6 +214,26 @@ def record_failure(module_name: str, exc: BaseException, *, reason: str | None =
     detail = reason or "%s: %s" % (type(exc).__name__, exc)
     _failures[module_name] = detail
     _skipped.pop(module_name, None)
+
+
+def set_privacy_enabled(enabled: bool) -> None:
+    """Refresh the feature flag without unloading platform registries or in-flight code."""
+    from admin.platform.privacy_module import PLUGIN_MODULE, require_provider
+
+    module = PLUGIN_MODULE
+    _failures.pop(module, None)
+    _skipped.pop(module, None)
+    if module in _loaded:
+        _loaded.remove(module)
+    if enabled:
+        try:
+            require_provider()
+        except Exception:
+            _failures[module] = "隐私模块加载失败"
+            raise
+        _loaded.append(module)
+    else:
+        _skipped[module] = "已停用"
 
 
 def reload_platforms() -> dict:

@@ -64,6 +64,7 @@ from admin.platform.xingchi.services import register_jobs
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.platform.xingchi.routers.inflight import router as inflight_router
 from admin.platform.xingchi.routers.health import router as health_router
+from admin.platform.xingchi.routers.privacy import router as privacy_router
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.platform.xingchi.routers")
@@ -72,6 +73,7 @@ router = APIRouter(prefix="/api/xingchi", tags=["xingchi"])
 router.include_router(inflight_router)
 # 上游健康检查：/api/xingchi/health、/health/probe、/health/history
 router.include_router(health_router)
+router.include_router(privacy_router)
 
 #: 同一时刻只允许一个批量建号任务（共享一个浏览器实例）
 _REGISTER_LOCK = threading.Lock()

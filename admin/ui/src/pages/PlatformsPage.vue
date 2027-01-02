@@ -15,7 +15,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NInput, type DropdownOption } from 'naive-ui'
-import { Download, PackagePlus, RefreshCw, ScanSearch, Upload } from 'lucide-vue-next'
+import { Download, PackagePlus, RefreshCw, ScanSearch, ShieldCheck, Upload } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
 import {
   Btn,
@@ -32,6 +32,7 @@ import {
   type TableRow,
 } from '@/components'
 import PlatformCardItem from './platforms/PlatformCardItem.vue'
+import OutboundPrivacyDrawer from './platforms/OutboundPrivacyDrawer.vue'
 import PlatformTransferDrawer from './platforms/PlatformTransferDrawer.vue'
 import PlatformInviteDialog from './platforms/PlatformInviteDialog.vue'
 import { usePlatformBenchColumns } from './platforms/benchColumns'
@@ -107,6 +108,7 @@ let controller: AbortController | null = null
  * 平台包本身就是插件，这里不另开表格 —— 卡片已经说明了「这个平台是什么」。
  * ------------------------------------------------------------------ */
 
+const privacyOpen = ref(false)
 const plugins = ref<PluginItem[]>([])
 const pluginInput = ref<HTMLInputElement | null>(null)
 const installing = ref(false)
@@ -753,6 +755,9 @@ watch(
           {{ t('page.platforms.action.export') }}
         </Btn>
         <IconBtn :label="t('common.refresh')" :icon="RefreshCw" :loading="loading" @click="refresh" />
+        <Btn variant="default" :icon="ShieldCheck" @click="privacyOpen = true">
+          {{ t('privacy.title') }}
+        </Btn>
         <Btn variant="default" :icon="PackagePlus" :loading="installing" @click="pickPlugin">
           {{ t('page.plugins.install') }}
         </Btn>
@@ -762,6 +767,7 @@ watch(
       </template>
     </PageHeader>
 
+    <OutboundPrivacyDrawer v-model:show="privacyOpen" />
     <input ref="pluginInput" type="file" accept=".zip" hidden @change="onPluginFile" />
 
     <ErrorBlock

@@ -389,3 +389,83 @@ def list_models(key: str, *, timeout: float = 30.0, proxy: str = "") -> list[dic
     plain = payload if isinstance(payload.get("data"), list) else _get_json(
         "/v1/models", key, **request_options)
     return plain.get("data") or []
+
+
+def _header_value(headers, name: str) -> str:
+    """Read one header from Starlette Headers or a plain case-sensitive dict."""
+    if headers is None:
+        return ""
+    value = None
+    try:
+        value = headers.get(name)
+    except Exception:  # noqa: BLE001
+        value = None
+    if value is None:
+        try:
+            wanted = name.lower()
+            for key, item in headers.items():
+                if str(key).lower() == wanted:
+                    value = item
+                    break
+        except Exception:  # noqa: BLE001
+            value = None
+    if value is None:
+        return ""
+    try:
+        return str(value).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _turn_metadata_object(headers, body: dict) -> dict:
+    """Prefer the real inbound Desktop metadata; fall back to client_metadata."""
+    client_meta = body.get("client_metadata") if isinstance(body.get("client_metadata"), dict) else {}
+    raw = _header_value(headers, "x-codex-turn-metadata")
+    if not raw:
+        raw = str(client_meta.get("x-codex-turn-metadata") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def child_scope(headers, body: dict) -> str:
+    """Partition a parent's local state by a bounded, explicit child identity.
+
+    Only a digest is retained. Never derive the child from message text,
+    a turn id, or a role shared by all children.
+    """
+    import hashlib
+    body = body if isinstance(body, dict) else {}
+    meta = _turn_metadata_object(headers, body)
+    cm = body.get("client_metadata")
+    cm = cm if isinstance(cm, dict) else {}
+
+    def value(raw):
+        if isinstance(raw, str) and 0 < len(raw) <= 4096 and raw.isprintable():
+            return raw.strip()
+        return ""
+
+    def fields(name, aliases=()):
+        values = [_header_value(headers, h) for h in aliases]
+        values.extend(obj.get(name) for obj in (meta, cm, body))
+        return list(dict.fromkeys(v for raw in values if (v := value(raw))))
+
+    agent = fields("agent_id", ("x-codex-agent-id", "x-agent-id"))
+    child = fields("subagent_id", ("x-codex-subagent-id", "x-subagent-id"))
+    child += fields("child_session_id", ("x-child-session-id",))
+    path = [v for v in fields("agent_name") if v.startswith("/root/") and len(v) > 6]
+    parent = fields("parent_thread_id", ("x-codex-parent-thread-id", "x-parent-thread-id"))
+    parent += fields("parent_session_id", ("x-parent-session-id",))
+    thread = fields("thread_id", ("thread-id", "thread_id", "x-thread-id"))
+    session = fields("session_id", ("session-id", "x-session-id", "x-conversation-id", "session_id"))
+    if not (child or path or parent or agent):
+        return ""
+    if not (session or thread or parent or child or agent):
+        return ""
+    raw = json.dumps([session, thread, parent, child, agent, path],
+                     ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()

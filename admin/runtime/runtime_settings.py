@@ -338,7 +338,16 @@ def save(db: Session, updates: dict) -> dict:
             errors[attr] = "未知配置项"
             continue
         key = PREFIX + attr
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
+        revert = raw is None or (isinstance(raw, str) and not raw.strip())
+        try:
+            value = _ENV_DEFAULTS[attr] if revert else _coerce(field, str(raw))
+            if attr == "MASK_ENABLED" and value:
+                from admin.platform.outbound_privacy import check_workbuddy_masks
+                check_workbuddy_masks(db, reversible=True)
+        except (ValueError, TypeError) as exc:
+            errors[attr] = str(exc)
+            continue
+        if revert:
             if db.query(SystemSetting).filter(SystemSetting.key == key).first():
                 db.query(SystemSetting).filter(SystemSetting.key == key).delete()
             _set_value(attr, _ENV_DEFAULTS[attr])
@@ -346,11 +355,6 @@ def save(db: Session, updates: dict) -> dict:
                 from admin.request_payload import configure
                 configure(None)
             reverted.append(attr)
-            continue
-        try:
-            value = _coerce(field, str(raw))
-        except (ValueError, TypeError) as exc:
-            errors[attr] = str(exc)
             continue
         if attr == "LOG_REQUEST_PAYLOAD":
             db.query(SystemSetting).filter(SystemSetting.key == key).delete()

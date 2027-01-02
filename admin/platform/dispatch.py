@@ -37,6 +37,7 @@ import os
 
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import json as _json
 import logging
 import re
@@ -703,32 +704,30 @@ _SLOW_HOTPATH_SEC = 0.05
 #: 「刚解析过的那份 body」的记忆：`(body, model)`。
 #:
 #: 一次请求里 `_model_of_body` 会被调用 8~9 次（后缀解析 / 反查 / 改道判定 /
-#: 退役判定 / 分叉日志 / 选路 …）。前 8KB 正则那条路是几十微秒，无所谓；
-#: 但 `model` 不在前 8KB 时会退回**整段 JSON 解析**，几 MB 的 body 就是几百
+#: 退役判定 / 分叉日志 / 选路 …）。顶层键定位那条路是几十微秒，无所谓；
+#: 但 `model` 不在标量前缀时会退回**整段 JSON 解析**，几 MB 的 body 就是几百
 #: 毫秒 × 9 次 —— 这是 2026-12-08 事件循环被按住的主要原因之一。
-#: 这里只记住**走过兜底**的那一份（`is` 比对，不是 `==`），
-#: 明面上的代价是最多钉住一个 body 对象，下一次请求就被替换掉。
-_model_memo: tuple[bytes, str] | None = None
+#: 只在本次请求中缓存走过兜底的那一份。请求结束时清空，避免保留原始正文。
+_model_memo: ContextVar[list[tuple[bytes, str]] | None] = ContextVar("dispatch_model_memo", default=None)
 
 
 def _model_of_body(body: bytes) -> str:
     """从 body 里取顶层 `model` 名。**尽量不解析整段 JSON。**"""
-    global _model_memo
     if not body:
         return ""
-    memo = _model_memo
-    if memo is not None and memo[0] is body:
-        return memo[1]
-    # 大 body 不做整段 json 解析：一轮长对话几 MB，每跳中间件都 parse
-    # 一次会明显拖慢首字延迟。顶层 `model` 字段几乎总在最前面，
-    # 先在前 8KB 里正则取；取不到再退回完整解析（正确性优先）。
-    head = body[:8192]
-    match = re.search(rb'"model"\s*:\s*"([^"\\]{1,200})"', head)
-    if match:
+    memo = _model_memo.get()
+    if memo:
+        last_body, model = memo[0]
+        if last_body is body:
+            return model
+    # Only an unambiguous top-level member can select the platform. A
+    # nested model in a tool result or a reasoning item is not a route.
+    span = _model_span(body)
+    if span is not None:
         try:
-            value = match.group(1).decode("utf-8")
-        except UnicodeDecodeError:
-            value = match.group(1).decode("utf-8", "replace")
+            value = _json.loads(body[span[0]:span[1]])
+        except (ValueError, UnicodeDecodeError):
+            return ""
         if value.strip():
             return value.strip()
     # 兜底：整段解析一次，结果记住，别在同一个请求里重算。
@@ -737,13 +736,14 @@ def _model_of_body(body: bytes) -> str:
         payload = _json.loads(body)
         value = str(payload.get("model") or "").strip() if isinstance(
             payload, dict) else ""
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         value = ""
     cost = time.monotonic() - t0
-    _model_memo = (body, value)
+    if memo is not None:
+        memo[:] = [(body, value)]
     if cost >= _SLOW_HOTPATH_SEC:
         logger.warning(
-            "dispatch 取模型名走了整段解析：%.0f ms / %d 字节（前 8KB 里没有 "
+            "dispatch 取模型名走了整段解析：%.0f ms / %d 字节（标量前缀里没有 "
             "顶层 model，请让客户端把 model 放在第一个键）", cost * 1000, len(body))
     return value
 
@@ -1715,7 +1715,7 @@ def _model_span(body: bytes) -> tuple[int, int] | None:
     `model` 不在可扫描前缀里，或者它前面的值是容器（要跳过几 MB 的
     `messages` 数组，Python 层字节循环比直接 parse 还慢）。
 
-    为什么不能像 `_model_of_body` 那样直接正则搜 body：用户消息正文里
+    为什么不能直接正则搜 body：用户消息正文里
     完全可能出现 `"model": "..."` 这种字样（本仓库的排障日志就是例子），
     按字节位置盲搜会改到**用户内容**里。这里从 `{` 起按 `"key":value` 走，
     所以改到的必然是顶层那个键。
@@ -1768,8 +1768,9 @@ def _model_span(body: bytes) -> tuple[int, int] | None:
 #: （`_model_id_for` 得到的结果在候选构造里又被用一遍）。没有这层缓存，
 #: 同一个目标名要被重新拼一遍 —— 拼接本身是 memcpy，几 MB 就是 10 ms 起，
 #: 重复 3 次就是 30 ms 压在事件循环上。
-#: 只留一格：`is` 比对输入对象，天然在下一个请求到来时失效。
-_rewrite_memo: tuple[bytes, str, bytes] | None = None
+#: 缓存只属于本次请求。结束或取消时清空，后台任务复制的上下文也不保留原文。
+_rewrite_memo: ContextVar[list[tuple[bytes, str, bytes]] | None] = ContextVar(
+    "dispatch_rewrite_memo", default=None)
 
 
 def _replace_model(body: bytes, mapped: str) -> bytes:
@@ -1788,12 +1789,13 @@ def _replace_model(body: bytes, mapped: str) -> bytes:
     现在改成**字节级拼接**：定位顶层 `model` 值的区间，只替换那几个字节。
     成本是一次前缀扫描 + 一次 memcpy，几 MB 的 body 也在毫秒级。
     """
-    global _rewrite_memo
     if not body or not mapped:
         return body
-    memo = _rewrite_memo
-    if memo is not None and memo[0] is body and memo[1] == mapped:
-        return memo[2]                       # 同一个 body 同一目标：直接命中
+    memo = _rewrite_memo.get()
+    if memo:
+        last_body, last_model, rewritten = memo[0]
+        if last_body is body and last_model == mapped:
+            return rewritten
     t0 = time.monotonic()
     escaped = _json_string_bytes(mapped)
     old = b""
@@ -1807,16 +1809,24 @@ def _replace_model(body: bytes, mapped: str) -> bytes:
     else:
         # `model` 在 64 KiB 之后（少见）。正确性优先，整段解析；
         # 大 body 由 `_replace_model_async` 丢到线程里做。
+        # 不能在选路阶段把重复键悄悄合并，否则后续平台策略无法识别歧义。
+        def unique_members(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("duplicate_json_keys")
+            return result
+
         try:
-            payload = _json.loads(body)
-        except (ValueError, UnicodeDecodeError):
+            payload = _json.loads(body, object_pairs_hook=unique_members)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return body
         if not isinstance(payload, dict) or payload.get("model") == mapped:
             return body
         old = str(payload.get("model") or "").encode("utf-8", "replace")
         payload["model"] = mapped
         out = _json.dumps(payload, ensure_ascii=False).encode()
-    _rewrite_memo = (body, mapped, out)
+    if memo is not None:
+        memo[:] = [(body, mapped, out)]
     cost = time.monotonic() - t0
     if cost >= _SLOW_HOTPATH_SEC:
         logger.warning(
@@ -2462,9 +2472,22 @@ async def _run_platform(dispatch, request, path: str, platform_id: str):
             content={"error": {"message": f"平台 {platform_id} 已被禁用",
                                "type": "invalid_request_error",
                                "code": "platform_disabled"}})
+    from admin.platform.privacy_contract import PrivacyBlocked, PrivacyModuleUnavailable
+
     try:
         response = await dispatch(request, path)
+    except (PrivacyBlocked, PrivacyModuleUnavailable):
+        raise
     except Exception as exc:  # noqa: BLE001 - 平台内部异常不该变成 500 裸奔
+        from admin.platform.outbound_privacy import SCOPE_MODE
+
+        if request.scope.get(SCOPE_MODE, "debug") != "debug":
+            # A gateway exception may contain a raw request or provider diagnostics.
+            logger.error("受保护平台 %s 处理 %s 失败", platform_id, path)
+            return _mark_uncertain(JSONResponse(
+                status_code=502, headers={"X-Should-Retry": "false"},
+                content={"error": {"message": "上游平台处理失败。",
+                                   "type": "server_error", "code": "platform_error"}}))
         logger.exception("平台 %s 处理 %s 失败", platform_id, path)
         # **打上"结果不确定"标记**：异常可能发生在已经打过上游之后，
         # 候选循环看到它就直接返回，不再把同一请求重放到下一个平台。
@@ -2576,6 +2599,16 @@ def _mark_waiting(scope) -> None:
         pass
 
 
+async def _unknown_route_policy(scope, path):
+    """A missing model suffix or failed lookup can hide any platform's privacy policy."""
+    from admin.platform import outbound_privacy as privacy
+
+    targets = {registry.DEFAULT_PLATFORM, *registry.ids()}
+    policy = await privacy.for_request(scope, path, targets)
+    scope["_mh_privacy_checked"] = True
+    return policy, any(policy.effective(pid) != "debug" for pid in targets)
+
+
 class PlatformDispatchMiddleware:
     """把非默认平台的 `/v1/*` 请求转交给该平台的网关实现。"""
 
@@ -2590,17 +2623,63 @@ class PlatformDispatchMiddleware:
         if path not in GATEWAY_PATHS:
             return await self.app(scope, receive, send)
         if path != raw_path:
+            scope = dict(scope)
+        memo: list[tuple[bytes, str]] = []
+        token = _model_memo.set(memo)
+        rewrites: list[tuple[bytes, str, bytes]] = []
+        rewrite_token = _rewrite_memo.set(rewrites)
+        try:
+            from admin.platform import outbound_privacy
+            from admin.observability import request_payload
+
+            # 403、404、预读失败等可在选定平台前返回。只有开启了正文采集时，
+            # 才要在发送这个提前响应前查询所有平台，避免保留未检查的原文。
+            inference = path in outbound_privacy.INFERENCE and scope.get("method", "").upper() in _BODY_METHODS
+            record = request_payload.current.get()
+
+            async def checked_send(message):
+                if message["type"] == "http.response.start" and not scope.get("_mh_privacy_checked"):
+                    try:
+                        await _unknown_route_policy(scope, path)
+                    except Exception:
+                        # Preserve the original error status, never the body.
+                        request_payload.suppress_current_body()
+                await send(message)
+
+            try:
+                capture = inference and record is not None and (
+                    record.get("_capture_enabled") or request_payload.body_wanted())
+                return await self._dispatch(scope, receive, checked_send if capture else send, path, raw_path)
+            except (outbound_privacy.PrivacyBlocked, outbound_privacy.PrivacyModuleUnavailable) as exc:
+                request_payload.suppress_current_body()
+                error = outbound_privacy.failure(isinstance(exc, outbound_privacy.PrivacyModuleUnavailable))
+                return await error(scope, receive, send)
+            except BaseException:
+                # 取消或异常时不能再等待数据库。保留异常本身和断连语义。
+                if inference and not scope.get("_mh_privacy_checked"):
+                    request_payload.suppress_current_body()
+                raise
+        finally:
+            rewrites.clear()
+            _rewrite_memo.reset(rewrite_token)
+            memo.clear()
+            _model_memo.reset(token)
+
+    async def _dispatch(self, scope, receive, send, path, raw_path):
+        if path != raw_path:
             # 兼容「base_url 多写了一层 /v1」：接管之后把 scope 里的路径
             # 也换成归一值，下游平台网关 / 日志 / 指标看到的是同一个路径。
             logger.info("dispatch 兼容重复 /v1 前缀：%s -> %s", raw_path, path)
-            scope = dict(scope)
             scope["path"] = path
             raw_path_field = scope.get("raw_path")
             if isinstance(raw_path_field, (bytes, bytearray)):
                 scope["raw_path"] = path.encode()
 
+        from admin.platform import outbound_privacy as privacy
+
         request = Request(scope, receive)
         tail = receive
+        policy = None
 
         # ---- 1) 有界预读 body（只对带 body 的写请求）----
         body = b""
@@ -2614,6 +2693,8 @@ class PlatformDispatchMiddleware:
                 # 显式传上限：`_read_body` 的默认参数在定义时就绑定死了，
                 # 显式传才能让上限成为可观测/可测试的单一来源。
                 body = await _read_body(receive, _BODY_HARD_CAP)
+                if len(body) > _MODEL_SPAN_LIMIT and _model_span(body) is None:
+                    await asyncio.to_thread(_model_of_body, body)
             except BodyTooLarge as exc:
                 # 未知长度（chunked）请求体已经越线：立刻停读并回 413。
                 # **不能**降级成空 body 继续转发 —— 那会让下游收到残缺请求，
@@ -2698,13 +2779,8 @@ class PlatformDispatchMiddleware:
                     model_name = _model_of_body(body)
                     if record is not None and model_name:
                         record["requested_model"] = model_name[:120]
-                    # 记原始请求体里的 model，用于定位「客户端到底发了什么名字」。
-                    # `bytes` 一定要记：`loop_watch` 抓到卡死在 json 解析时，
-                    # 只有知道这次 body 有多大才能判断「是不是几 MB 的长对话」。
-                    logger.info("dispatch 收到 | path=%s bytes=%d model=%r body_head=%r",
-                                path, len(body), model_name,
-                                (body[:220].decode("utf-8", "replace")
-                                 if body else ""))
+                    # 请求体在此时尚未经出站隐私检查。
+                    logger.info("dispatch 收到 | path=%s bytes=%d model=%r", path, len(body), model_name)
                     # **请求一开始就在实时面板里出现一行 running**：
                     # 否则一个跑 30 秒的任务，前 28 秒面板什么都看不到。
                     #
@@ -2800,6 +2876,23 @@ class PlatformDispatchMiddleware:
                         pass
                 except Exception:  # noqa: BLE001
                     pass
+
+        elif (path in privacy.INFERENCE and request.method in _BODY_METHODS
+              and _BODY_HARD_CAP > 0 and request.headers.get("content-length", "0") != "0"):
+            # 未读到模型后缀时，不能把受保护的请求误送到不受保护的默认平台。
+            # 所有平台都未启用时，保留既有的「交给下游判断超限」契约。
+            policy, protected = await _unknown_route_policy(scope, path)
+            if protected:
+                try:
+                    oversized = int(request.headers["content-length"]) > _BODY_HARD_CAP
+                except (KeyError, ValueError):
+                    oversized = False
+                if not oversized:
+                    raise privacy.PrivacyBlocked("uninspected_payload")
+                return await JSONResponse(status_code=413, content={"error": {
+                    "message": "请求体超过预读上限，无法确认目标平台的隐私策略，本次请求未转发。",
+                    "type": "invalid_request_error", "code": "body_too_large",
+                }})(scope, receive, send)
 
         # ---- 1.5) `/v1/models` 不走单平台：直接聚合全平台返回 ----
         # 之前它只返回默认平台的模型（17 个），其它平台的模型在客户端
@@ -2929,6 +3022,10 @@ class PlatformDispatchMiddleware:
                 status_code=404,
                 content=model_not_found_payload(exc))(scope, receive, send)
         except Exception:  # noqa: BLE001
+            if path in privacy.INFERENCE:
+                policy, protected = await _unknown_route_policy(scope, path)
+                if protected:
+                    raise privacy.PrivacyModuleUnavailable() from None
             logger.warning("平台解析失败，回落默认平台", exc_info=True)
             platform_id, realm = registry.DEFAULT_PLATFORM, ""
         if suffix_platform:
@@ -3121,6 +3218,15 @@ class PlatformDispatchMiddleware:
                     message["headers"] = headers
                 await send(message)
 
+            if policy is None:
+                policy = await privacy.for_request(scope, path, (platform_id,))
+            scope["_mh_privacy_checked"] = True
+            mode = policy.effective(platform_id)
+            if mode != "debug":
+                scope[privacy.SCOPE_MODE] = mode
+                body = await privacy.prepare(scope, body, platform_id, mode, path)
+                scope["_wb_body"] = body
+                receive = _replay_receive(body, tail)
             return await self.app(scope, receive, _wrapped)
 
         spec = _spec_with_gateway(platform_id, realm)
@@ -3201,6 +3307,15 @@ class PlatformDispatchMiddleware:
             # `_reorder_by_ttft`）。不开聚合时不动 —— 显式指定 / Key 绑定的平台是用户意图。
             candidates = _reorder_by_ttft(candidates, model)
 
+        # Decide before the first candidate can publish diagnostics. Use actual
+        # spec IDs (including the selected realm), not a client-supplied name.
+        specs = [_spec_with_gateway(pid, region) for pid, region, _ in candidates[:3]]
+        targets = [s.id if s else row[0] for s, row in zip(specs, candidates)]
+        if policy is None:
+            policy = await privacy.for_request(scope, path, targets)
+        scope["_mh_privacy_checked"] = True
+        minimum = 0
+        original_headers = scope.get("headers", [])
         last_response = None
         walk_started = time.monotonic()
         budget = _AGGREGATE_BUDGET if auto_route else 0.0
@@ -3217,7 +3332,13 @@ class PlatformDispatchMiddleware:
                     break
             # 同样走兜底：`trae` 这类存储平台没有自己的 spec，
             # 直接 get 会得到 None -> 被 continue 跳过 -> 最后报 no_platform。
-            target_spec = _spec_with_gateway(target, target_realm)
+            target_spec = specs[index]
+            mode = policy.effective(targets[index])
+            level = privacy.LEVEL[mode]
+            if level < minimum:
+                # A retry must never send the same request under a weaker policy.
+                continue
+            minimum = level
             target_module = _module_of(target_spec)
             target_dispatch = (getattr(target_module, "dispatch", None)
                                if target_module is not None else None)
@@ -3226,8 +3347,14 @@ class PlatformDispatchMiddleware:
             # 回显用 **spec.id**（`trae-cn`）而不是存储名（`trae`）：
             # 面板上看到的是「Trae 国内版」，`x-gateway-platform`
             # 回 `trae` 对不上，排查时会以为落错平台。
-            _set_state(scope, (target_spec.id if target_spec else target),
-                       target_realm)
+            if path in privacy.INFERENCE and request.method in _BODY_METHODS:
+                scope["headers"] = original_headers
+                scope[privacy.SCOPE_MODE] = mode
+                scope.pop(privacy.SCOPE_MAGPIE, None)
+                if targets[index] == "xingchi":
+                    scope[privacy.SCOPE_MAGPIE] = policy.magpie_options()
+                target_body = await privacy.prepare(scope, target_body, targets[index], mode, path)
+            _set_state(scope, targets[index], target_realm)
             scope["_wb_body"] = target_body
             attempt_request = Request(scope, _replay_receive(target_body, tail)) if target_body else request
             attempt_started = time.monotonic()
@@ -3260,7 +3387,12 @@ class PlatformDispatchMiddleware:
                 logger.warning(
                     "平台 %s 内部异常，结果不确定，停止尝试其它候选平台", target)
                 return await response(scope, receive, send)
-            has_next = index < len(candidates) - 1
+            # A provider denial must not replay a prompt to another platform.
+            if (status in _RETRYABLE_STATUS and
+                    (getattr(response, "headers", None) or {}).get("x-should-retry", "").strip().lower() == "false"):
+                return await response(scope, receive, send)
+            # 星驰专属 Magpie 规则没有等价的跨平台策略，不能按同名等级重放。
+            has_next = index + 1 < len(targets) and not scope.get(privacy.SCOPE_MAGPIE)
             if status not in _RETRYABLE_STATUS or not has_next:
                 # 成功（或最后一个候选）：套一层**不缓冲**的测量生成器 —— 记首字
                 # 时间喂给候选排序，并记「这条流由谁结束」，排障时不用猜。

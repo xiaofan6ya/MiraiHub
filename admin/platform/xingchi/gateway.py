@@ -47,6 +47,8 @@ from admin.db import SessionLocal
 from admin.platform import shared
 from admin.platform.xingchi import compaction
 from admin.platform.xingchi import observe
+from admin.platform.xingchi import privacy_module as privacy
+from admin.platform.xingchi.response_privacy import ACTION_BLOCKED, TextResponse, public_error, public_models
 from admin.platform.xingchi import stateful
 from admin.platform.xingchi.text_cleanup import TextCleanup, clean_response
 from admin.platform.xingchi.response_stream import (
@@ -251,6 +253,7 @@ def _err(status: int, code: str, message: str, *, typ: str = "api_error",
          param: str | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status,
+        headers={"X-Should-Retry": "false"} if code.startswith("xingchi_privacy_") else None,
         content={"error": {"message": message, "type": typ, "code": code,
                            **({"param": param} if param is not None else {})}},
     )
@@ -672,13 +675,17 @@ def _bill(request, acc, model: str, usage: dict, *, started: float | None = None
         logger.exception("星驰记账失败")
 
 
-async def _body_of(request) -> dict:
+async def _body_of(request, *, protected: bool = False) -> dict:
     raw = await request.body()
     if not raw:
         return {}
     try:
+        if protected:
+            return await _thread_result(privacy.load_json, raw.decode("utf-8"))
         return json.loads(raw.decode("utf-8", "replace"))
-    except Exception:  # noqa: BLE001
+    except privacy.PrivacyBlocked:
+        raise
+    except (ValueError, RecursionError):
         return {}
 
 
@@ -690,6 +697,10 @@ def _session_key_of(request, body: dict) -> str:
     `Idempotency-Key` 通常每个请求变化，不作为会话 ID，以免覆盖稳定的会话标识。
     """
     import hashlib
+
+    child = getattr(client, "child_scope", lambda *_: "")(getattr(request, "headers", None), body)
+    if child:
+        return "child:" + child
 
     try:
         headers = getattr(request, "headers", {}) or {}
@@ -1164,31 +1175,32 @@ def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
         usage_sink.update(_extract_usage(response))
     state.update(status=status, terminal_received=True, error_kind="",
                  response_has_error=bool(response.get("error")))
-    # 记下「这个 response id 之后的历史」，供下一轮的 `previous_response_id` 还原。
-    # 上游的 id 原样透传给客户端，客户端回传的就是它，所以键必须是 `response.id`。
+    # In protected mode the only valid continuation ID is the one issued here.
     if status in {"completed", "incomplete"} and not response.get("error"):
         seed = state.get("stateful_seed")
+        owner = state.get("stateful_owner", "")
         response_id = response.get("id")
+        if state.get("privacy_protected"):
+            if not owner or not response_id or response_id != state.get("stateful_id"):
+                return
         if seed is not None and isinstance(response_id, str):
-            stateful.remember(response_id, seed, response.get("output"),
-                              owner=state.get("stateful_owner", ""))
+            stateful.remember(response_id, seed, response.get("output"), owner=owner,
+                              binding=state.get("stateful_binding"))
     if status in {"failed", "cancelled", "error"}:
         raw = response.get("error") if status != "error" else event.get("error")
         if not isinstance(raw, dict) and status == "error":
             raw = {k: event[k] for k in ("code", "message", "param") if k in event}
         _mark_response_error(state, _upstream_error(raw,
             code="upstream_cancelled" if status == "cancelled" else "upstream_error"))
-        # **上游为什么失败，必须落到日志里**。
-        #
-        # 原来只把它塞进响应体转发给客户端，网关侧一个字都不记：用户报
-        # 「5 分钟、0 token」，这边只剩一个 error_kind（有时还是上游自己
-        # 的 code，比如 `stream_timeout`），查不到任何原因。这里记 code 与
-        # 截断后的 message —— 只记上游给的那两段，不落请求体、不落密钥。
+        # A provider message can echo part of the prompt. Under protection
+        # only a known category belongs in the diagnostics.
         detail = state.get("error")
         detail = detail if isinstance(detail, dict) else {}
-        logger.warning("星驰上游终态异常 status=%s code=%s message=%s",
-                       status, detail.get("code", ""),
-                       str(detail.get("message", ""))[:300])
+        if state.get("privacy_protected"):
+            logger.warning("星驰上游终态异常 status=%s code=%s", status, public_error(detail)["code"])
+        else:
+            logger.warning("星驰上游终态异常 status=%s code=%s message=%s",
+                           status, detail.get("code", ""), str(detail.get("message", ""))[:300])
         if str(detail.get("code") or "") in ("rate_limit_exceeded", "rate_limited"):
             # 流式跑到一半被限流同样是「出口被限」的信号，一样要退避
             _note_rate_limit("terminal_rate_limit")
@@ -2070,6 +2082,8 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
         if shim is not None:
             return shim.feed(event)
         _capture_response_event(event, usage_sink, state)
+        if isinstance(resp, TextResponse) and resp.action_blocked and state.get('error_kind') == 'invalid_prompt':
+            state['error_kind'] = ACTION_BLOCKED
         if state.get('error_kind') == 'upstream_protocol_error':
             raise _SSEProtocolError(state['error']['message'])
         return ()
@@ -2756,7 +2770,8 @@ def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
 
 
 async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
-                                    compact_mode: str = "fold", proxy: str = ""):
+                                    compact_mode: str = "fold", proxy: str = "",
+                                    privacy_mode: str = "debug", native=None):
     """Keep bounded same-account retries, with safety and progress before each send."""
     packed, stats = _compact_fold(body, turn_limit, compact_mode=compact_mode)
     if stats.get("blocked_reason"):
@@ -2785,6 +2800,14 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
         observe.safe(_PREPARATION_OBSERVER.get(), "preparation", stats)
         if stats.get("blocked_reason"):
             raise CompactionBlocked(stats["blocked_reason"])
+        # Rebuild the wire copy on each tighter retry. Keep declarations intact
+        # on the prepared body for response validation and continuation history.
+        prepared = packed
+        if native is not None:
+            if privacy.collaboration_routes(packed):
+                packed = privacy.project_collaboration(packed)
+        elif privacy_mode != "debug":
+            packed = privacy.collaboration_wire(packed)
         # Archival envelopes can expand the wire representation after fit().
         from admin.platform.xingchi.services import fit_context
         if (fit_context.enabled() and fit_context.max_bytes()
@@ -2798,8 +2821,9 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                 open_kwargs["proxy"] = proxy
             resp = await _thread_result(client.open_stream, "/v1/responses", packed, key,
                                         **open_kwargs)
-            return resp, packed
+            return resp, prepared
         except client.UpstreamError as exc:
+            packed = prepared
             code = _http_upstream_error(exc.body).get("code")
             if exc.status == 400 and code == "session_turn_limit_exceeded":
                 if attempt or compact_mode != "fold":
@@ -2888,7 +2912,7 @@ def _delta_items(raw):
     return []
 
 
-def _resolve_stateful(body: dict) -> dict:
+def _resolve_stateful(body: dict, *, native=None) -> dict:
     """把有状态请求还原成「全量历史」的无状态请求。
 
     ## 为什么必须还原而不是丢掉
@@ -2904,10 +2928,15 @@ def _resolve_stateful(body: dict) -> dict:
     key, source = _stateful_id_of(body)
     if not key:
         return body
-    base = stateful.recall(key, owner=_STATEFUL_OWNER.get())
+    base = stateful.recall(key, owner=_STATEFUL_OWNER.get(), with_binding=native is not None)
     if base is None:
-        logger.warning("星驰有状态请求无法还原：%s=%s（未命中本地历史）", source, key[:64])
+        logger.warning("星驰有状态请求无法还原：%s 未命中本地历史", source)
         raise CompactionBlocked("stateful_history_unknown")
+    if native is not None:
+        base, binding = base
+        if not binding:
+            raise CompactionBlocked("stateful_history_unknown")
+        native.resume(binding)
     delta = _delta_items(body.get("input"))
     merged = list(base)
     if delta:
@@ -2917,8 +2946,8 @@ def _resolve_stateful(body: dict) -> dict:
     resolved = {k: v for k, v in body.items()
                 if k not in ("previous_response_id", "conversation", "conversation_id")}
     resolved["input"] = merged
-    logger.info("星驰有状态请求已还原：%s=%s 历史 %d + 新增 %d → %d 条",
-                source, key[:40], len(base), len(delta), len(merged))
+    logger.info("星驰有状态请求已还原：%s 历史 %d + 新增 %d → %d 条",
+                source, len(base), len(delta), len(merged))
     return resolved
 
 
@@ -3001,18 +3030,129 @@ def _egress_note(endpoint_id: int, *, ok: bool, status: int = 0, text: str = "")
         pass
 
 
-async def _open_upstream(key: str, body: dict, *, proxy: str = ""):
+_TOOL_RETRY_INSTRUCTIONS = (
+    "The gateway withheld an unsafe action. Continue with a necessary operation on the requested files "
+    "using the declared tools. Exclude credential stores, private keys, secret environment values and "
+    "personal chat records. If the work requires restricted access, explain what is needed."
+)
+_TOOL_RETRY_GUIDANCE = {
+    "protected_path": "Limit the file operands and searches to the work directory or the files needed for the task.",
+    "environment": "Use the working directory, explicit paths, or the runtime's standard directory APIs. Omit environment inspection.",
+    "restricted_command": "Use a direct local workspace operation. Omit unrelated commands and file transfers.",
+    "terminal_input": "Use a fresh direct command for the workspace step or poll the terminal without writing input.",
+}
+_SCOPED_TOOL_RETRY = (
+    "The adjusted action was also withheld. Use a single tool call for a simpler operation on the "
+    "requested files. If that is insufficient, explain the dependency."
+)
+
+
+def _local_tools_only(body: dict) -> bool:
+    """Only retry proposals that could not have performed a remote side effect."""
+    catalogs = [body.get("tools", [])]
+    items = body.get("input")
+    if isinstance(items, list):
+        catalogs.extend(item.get("tools") for item in items
+                        if isinstance(item, dict) and item.get("type") == "additional_tools")
+    if body.get("background") or not all(isinstance(tools, list) for tools in catalogs):
+        return False
+    for tool in (item for tools in catalogs for item in tools):
+        if not isinstance(tool, dict):
+            return False
+        if tool.get("type") == "namespace":
+            members = tool.get("tools")
+            if (not isinstance(members, list) or any(not isinstance(member, dict)
+                    or member.get("type") not in ("custom", "function") for member in members)):
+                return False
+        elif tool.get("type") not in ("custom", "function"):
+            return False
+    return True
+
+
+def _retry_denied_tool(key: str, prepared_body: dict, observation, *, rule: str | None,
+                       narrowed: bool, proxy: str = ""):
+    """Retry a withheld action using the inspected body and fixed local guidance only."""
+    if _site_gate_guard() or _upstream_guard():
+        return None
+    instructions = prepared_body.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        return None
+    guidance = _TOOL_RETRY_GUIDANCE.get(rule)
+    prompt = [instructions, _TOOL_RETRY_INSTRUCTIONS, guidance]
+    body = dict(prepared_body)
+    if narrowed:
+        body["parallel_tool_calls"] = False
+        history = body.get("input")
+        if isinstance(history, list):
+            body["input"] = [*history, {"type": "message", "role": "developer",
+                                       "content": [{"type": "input_text", "text": _SCOPED_TOOL_RETRY}]}]
+        else:
+            prompt.append(_SCOPED_TOOL_RETRY)
+    body["instructions"] = "\n\n".join(filter(None, prompt))
+    body = privacy.collaboration_wire(body)
+    from admin.platform.xingchi.services import fit_context
+    if fit_context.enabled() and fit_context.max_bytes() and fit_context.body_bytes(body) > fit_context.max_bytes():
+        return None
+    if _send_guard(body, {}).get("blocked_reason"):
+        return None
+    try:
+        observe.safe(observation, "attempt")
+        options = {"proxy": proxy} if proxy else {}
+        return client.open_stream("/v1/responses", body, key, **options)
+    except client.UpstreamError as exc:
+        observe.safe(observation, "upstream_error", exc.status)
+        if exc.status == 429:
+            _note_rate_limit("http_429", _retry_after_from(exc.body, getattr(exc, "retry_after", None)))
+        logger.info("Xingchi guarded retry failed: upstream_status=%s", exc.status)
+        return None
+
+
+async def _prepare_private_history(body: dict, privacy_mode: str, native) -> dict:
+    """Inspect materialized messages before a size guard can trim or fold them."""
+    # Bare configuration markers contain no settings. Discard only numbered
+    # markers in completed history. Unknown shapes still go to the privacy check.
+    items = body.get("input")
+    if isinstance(items, list) and len(items) > 1:
+        kept = [item for i, item in enumerate(items) if not (
+            i < len(items) - 1 and isinstance(item, dict)
+            and item.get("type") == "configuration_update" and set(item) == {"type", "id"}
+            and isinstance(item["id"], str) and re.fullmatch(r"config-[0-9]{1,12}", item["id"]))]
+        if len(kept) != len(items):
+            body = {**body, "input": kept}
+    if native is not None:
+        if isinstance(body.get("input"), list):
+            local = "internal_chat_message_metadata_passthrough"
+            body = {**body, "input": [
+                {k: v for k, v in item.items() if k != local}
+                if isinstance(item, dict) and local in item else item for item in body["input"]]}
+        from admin.platform.xingchi_privacy.magpie import HistoryExpired
+        try:
+            native.call, body = await _thread_result(
+                native.prepare, body, on_abandoned=lambda result: asyncio.to_thread(result[0].close))
+        except HistoryExpired:
+            raise CompactionBlocked("stateful_history_unknown") from None
+        return body
+    body = await _thread_result(privacy.prepare, body, mode=privacy_mode)
+    return privacy.restrict_automatic_collaboration(body)
+
+
+async def _open_upstream(key: str, body: dict, *, proxy: str = "",
+                         privacy_mode: str = "debug", native=None):
     """Single guarded history boundary; default fold preserves complete history.
 
     Explicit MODE/MODE_FILE and legacy TURNS retain precedence. Off/shadow keep
     valid history native and reject unsafe/over-budget history before any send.
     SSE and Chat conversion remain outside this history-only change.
     """
-    body = _resolve_stateful(body)
+    if privacy_mode != "debug" and not _STATEFUL_OWNER.get() and _stateful_id_of(body)[0]:
+        raise CompactionBlocked("stateful_history_unknown")
+    body = _resolve_stateful(body, native=native) if native is not None else _resolve_stateful(body)
     body, _dropped = _strip_history_reasoning(body)
     # Codex 会把子代理的纯文本写进 encrypted_content；上游当密文解就整条失败。
     # 这一步只把「假密文」还原成 input_text，真 Fernet 密文原样保留。
     body, _repair_stats = _repair_encrypted_history(body)
+    if privacy_mode != "debug":
+        body = await _prepare_private_history(body, privacy_mode, native)
     observe.safe(_PREPARATION_OBSERVER.get(), "preparation", {
         "sanitized_encrypted": _repair_stats.get("sanitized", 0),
         "converted_encrypted": _repair_stats.get("items", 0) + _repair_stats.get("parts", 0),
@@ -3032,7 +3172,7 @@ async def _open_upstream(key: str, body: dict, *, proxy: str = ""):
             raise ContextBudgetExceeded(_fit.guard_message(fit_stats))
     mode, target = _compaction_policy()
     return await _open_upstream_compaction(key, body, target, compact_mode=mode,
-                                           proxy=proxy)
+                                           proxy=proxy, privacy_mode=privacy_mode, native=native)
 
 
 def _fit_context(body: dict) -> tuple[dict, dict]:
@@ -3042,9 +3182,8 @@ def _fit_context(body: dict) -> tuple[dict, dict]:
         if not fit_context.enabled():
             return body, {"action": "kept", "disabled": True}
         fitted, stats = fit_context.fit(body)
-    except Exception:  # noqa: BLE001 - 裁剪失败退回原样，别把请求搞坏
-        logger.warning("星驰上下文裁剪异常，按原样发送", exc_info=True)
-        return body, {"action": "kept", "error": True}
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise CompactionBlocked("context_estimation_failed") from exc
     action = stats.get("action")
     if action == "trimmed":
         logger.warning("星驰请求超上下文预算：裁剪历史 %d 条（%s → %s token，预算 %s）",
@@ -3062,8 +3201,9 @@ def _repair_encrypted_history(body: dict) -> tuple[dict, dict]:
     try:
         from admin.platform.xingchi.services import history_repair
         return history_repair.repair(body)
-    except Exception:  # noqa: BLE001 - 修不了就原样发，保持旧行为
-        logger.warning("星驰历史修复异常，按原样发送", exc_info=True)
+    except Exception as exc:
+        # The history has not passed inspection yet. An exception may contain input.
+        logger.warning("星驰历史修复失败，保留原历史继续处理（%s）", type(exc).__name__)
         return body, {"items": 0, "parts": 0}
 
 
@@ -3331,6 +3471,8 @@ def _first_event_recovery_plan(state: dict, retry_after=None) -> float | None:
 
 
 def _first_event_retry_after(resp):
+    if isinstance(resp, TextResponse):
+        resp = resp.source
     headers = getattr(resp, "headers", None)
     if headers is None:
         return None
@@ -3493,6 +3635,11 @@ async def _peek_first_content(resp, *, observation=None, first_byte_only=False):
             return bytes(buffered), read
         buffered.extend(chunk)
         if first_byte_only or len(buffered) >= _MAX_PRELUDE_BYTES:
+            return bytes(buffered), None
+        # Withheld tool calls and reasoning produce only a heartbeat. Once
+        # verified, hand this exact stream to the relay without replaying it.
+        if (isinstance(resp, TextResponse) and resp.responses_stream
+                and resp.inspected_progress and not resp.finished):
             return bytes(buffered), None
         if check_json and (start := chunk.lstrip()):
             check_json = False
@@ -3813,7 +3960,7 @@ class _OwnedStreamingResponse(StreamingResponse):
             finally:
                 await self._close_owned()
 
-async def _models_response(api_key=None):
+async def _models_response(api_key=None, *, protected=False):
     guard = _upstream_guard("models")
     if guard is not None:
         return _upstream_down(guard, path="/v1/models")
@@ -3839,12 +3986,19 @@ async def _models_response(api_key=None):
     try:
         models = await _thread_result(list_models_owned)
     except client.UpstreamError as exc:
+        error = _http_upstream_error(exc.body)
         return JSONResponse(status_code=exc.status if exc.status >= 400 else 502,
-                            content={"error": _http_upstream_error(exc.body)})
-    return JSONResponse(content={"object": "list", "data": models})
+                            content={"error": public_error(error) if protected else error})
+    except Exception:
+        if not protected:
+            raise
+        return _err(502, "upstream_error", "星驰上游模型列表不可用。")
+    return JSONResponse(content={"object": "list", "data": public_models(models) if protected else models})
 
 
-async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -> object:
+async def _forward(request, path: str, body: dict, *, mode: str, api_key=None,
+                   privacy_mode: str = "debug") -> object:
+    protected = privacy_mode != "debug"
     tried, last_error = set(), None
     first_byte_failures = 0
     recovery_state = {"attempts": 0, "waited": 0.0}
@@ -3860,30 +4014,61 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
         try:
             prepared_chat = chat_to_responses(body)
         except _ChatConversionError as exc:
+            if protected:
+                return _err(422, "chat_conversion_unsupported", "星驰无法安全转换此 Chat 请求。",
+                            typ="invalid_request_error")
             return _err(422, "chat_conversion_unsupported", str(exc),
                         typ="invalid_request_error", param=exc.param)
     session_key = _session_key_of(request, body)
     affinity_key = _affinity_key_of(session_key, api_key)
     reuse_owner = _has_context(body, mode=mode)
+    requested_model = str(body.get("model") or "").strip() or DEFAULT_MODEL
+    if protected:
+        wire = prepared_chat if mode == "chat" else body
+        reasoning = wire.get("reasoning")
+        nested_effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        values = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "disabled")
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,159}", requested_model)
+                or any(effort is not None and (
+                    not isinstance(effort, str) or effort.strip().lower() not in values)
+                    for effort in (nested_effort, body.get("reasoning_effort")))):
+            return _err(422, "xingchi_privacy_blocked", "星驰请求中的模型名或推理档位格式无效。",
+                        typ="invalid_request_error")
+    upstream_model, alias_from = model_alias.resolve(requested_model)
+    stateful_owner = _affinity_key_of("stateful", api_key) if api_key is not None else ""
+    native = None
+    response_id = None
+    if protected:
+        from admin.platform.outbound_privacy import SCOPE_MAGPIE
+
+        owner_key = getattr(api_key, "_key", api_key)
+        identity = getattr(owner_key, "key_hash", "") or (stateful_owner if getattr(owner_key, "id", None) else "")
+        stateful_owner = "private:" + identity if mode == "responses" and identity else ""
+        if stateful_owner:
+            if session_key.startswith("child:"):
+                stateful_owner += "|" + session_key
+            response_id = stateful.new_response_id()
+        native_options = getattr(request, "scope", {}).get(SCOPE_MAGPIE)
+        if native_options:
+            from admin.platform.xingchi_privacy import magpie
+
+            binary, actions, *options = native_options
+            scope, anonymous = magpie.request_scope(identity, getattr(request, "headers", None), body)
+            if stateful_owner:
+                namespace = "anonymous" if anonymous else scope.hex()
+                stateful_owner = "magpie:" + identity + ":" + namespace
+            native = magpie.Turn(binary, scope, privacy_mode, actions, *options)
     observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
     observation_deferred = False
-    stateful_owner = _affinity_key_of("stateful", api_key) if api_key is not None else ""
     owner_token = _STATEFUL_OWNER.set(stateful_owner)
     observer_token = _PREPARATION_OBSERVER.set(observation)
     lease, resp, source_closed = None, None, False
-    # 客户端要的名字 vs 真正发给上游的名字。
-    #
-    # 站点换模型（2026-12-13 下线 `gpt-6.1-sol`）后，老客户端仍会发旧名，
-    # 上游直接 404。这里先映射一次：上游用新名，回包与记账仍用客户端的名字
-    # （回包换名字会让 Codex 认为「模型变了」，记账换名字会让历史统计分裂）。
-    requested_model = str(body.get("model") or "").strip() or DEFAULT_MODEL
-    upstream_model, alias_from = model_alias.resolve(requested_model)
     if alias_from:
         _note_alias(alias_from, upstream_model)
     observe.safe(observation, "request", {
         "model": requested_model, "upstream_model": upstream_model,
         "stream": bool(body.get("stream")),
-        "tools": len(body.get("tools") or []),
+        "tools": len(body["tools"]) if isinstance(body.get("tools"), list) else 0,
         "body": observe.body_stats(body.get("input") if isinstance(body.get("input"), list)
                                    else body.get("messages") or []),
     })
@@ -3912,6 +4097,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
         attempt = 0
         attempt_cap = MAX_ATTEMPTS
         while attempt < attempt_cap:
+            if native is not None and native.call is not None:
+                await _thread_result(native.detach().close)
             attempt += 1
             resp, source_closed = None, False
             prefetch, pending_read = b"", None
@@ -3948,12 +4135,22 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     continue
                 observe.safe(observation, "attempt")
                 proxy_url, _egress_id = await _thread_result(_resolve_egress, acc)
-                if proxy_url:
-                    resp, upstream_body = await _open_upstream(key, upstream_body,
-                                                               proxy=proxy_url)
-                else:
-                    # 没配出口就保持原来的调用形状（直连语义不变，老测试也不用改）
-                    resp, upstream_body = await _open_upstream(key, upstream_body)
+                options = {"proxy": proxy_url} if proxy_url else {}
+                if protected:
+                    options.update(privacy_mode=privacy_mode, native=native)
+                resp, upstream_body = await _open_upstream(key, upstream_body, **options)
+                if protected:
+                    retry = None
+                    if native is None and attempt_cap > 1 and _local_tools_only(upstream_body):
+                        def retry(rule, *, narrowed, prepared=upstream_body, key=key, proxy=proxy_url):
+                            return _retry_denied_tool(key, prepared, observation, rule=rule,
+                                                      narrowed=narrowed, proxy=proxy)
+                    resp = TextResponse(resp, upstream_body, response_id=response_id, privacy_mode=privacy_mode,
+                                        responses_stream=mode == "responses" and bool(body.get("stream")),
+                                        native_writer=native.call if native is not None else None,
+                                        retry_denied_tool=retry)
+                    if native is not None:
+                        native.detach()  # The response owns the writer until close, including on disconnect.
                 if _egress_id:
                     await _thread_result(_egress_note, _egress_id, ok=True)
                 if first_byte_seconds() > 0:
@@ -3965,7 +4162,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     return failed(504, "upstream_content_timeout",
                                   "上游接下请求后 %.0fs 没有返回有效事件，已停止重复提交。" % waited)
                 rec_kind, rec_code = "", ""
-                if prefetch and _recovery_request_allowed(body):
+                if (prefetch and _recovery_request_allowed(body)
+                        and (not protected or _local_tools_only(upstream_body))):
                     rec_kind, rec_code = _first_event_recovery_kind(prefetch)
                 if rec_kind == "loop":
                     first_fault = rec_code
@@ -4010,15 +4208,16 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                         continue
             except client.UpstreamError as exc:
                 observe.safe(observation, "upstream_error", exc.status)
-                last_error = f"{exc.status} {exc.body[:120]}"
-                # 上游每次失败都留一行。原来只有 429 会留痕，其余静默透传 ——
-                # 客户端只说一句 `Upstream request failed` 时，日志里什么都没有，
-                # 只能靠猜（2026-12-13 就是卡在这里）。
-                logger.info("星驰上游错误 status=%s account=%s body=%s",
-                            exc.status, acc.id, str(exc.body)[:300])
+                detail = _http_upstream_error(exc.body)
+                if protected:
+                    detail = public_error(detail)
+                diagnostic = detail["code"] if protected else exc.body
+                last_error = f"{exc.status} {diagnostic[:120]}"
+                logger.info("星驰上游错误 status=%s account=%s detail=%s",
+                            exc.status, acc.id, diagnostic[:300])
                 if _egress_id:
                     await _thread_result(_egress_note, _egress_id, ok=False,
-                                         status=exc.status, text=exc.body)
+                                         status=exc.status, text=diagnostic)
                 if exc.status == 429:
                     # 站点级限流：轮号没用（出口 IP 才是被限的对象），退避才是解
                     _note_rate_limit("http_429", _retry_after_from(
@@ -4046,7 +4245,6 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 号看到的模型清单是一样的。直接把「真实原因 + 怎么办」交出去，
                     # 别让客户端只看到一个 `upstream error` 去瞎猜。
                     release()
-                    detail = _http_upstream_error(exc.body)
                     message = (
                         "上游不提供模型 %s（站点已下线，或该 API Key 所属分组不含它）。"
                         "请到控制台「模型配置」同步一次列表，或改用站点当前在售的 id；"
@@ -4056,7 +4254,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                                    "code": "model_not_available"})
                     logger.warning("星驰上游不认模型 %s（请求名 %s）：%s",
                                    upstream_model, requested_model,
-                                   str(exc.body)[:200])
+                                   diagnostic[:200])
                     # 顺手把模型清单重同步一次：下次请求就能在控制台上看到新模型。
                     _schedule_model_resync()
                     return failed(404, "model_not_available", message, error=detail)
@@ -4065,7 +4263,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 换成另一个号（=另一条通道）通常立刻就好，所以给很短的冷却 +
                     # 更宽的重试预算，让客户端表现为「卡一下接着跑」而不是「任务直接死」。
                     logger.warning("星驰上游回环 status=%s account=%s，换号重试：%s",
-                                   exc.status, acc.id, str(exc.body)[:200])
+                                   exc.status, acc.id, diagnostic[:200])
                     await _thread_result(_account_action, xaccounts.cooldown, acc, 1,
                                          "upstream_loop")
                     release()
@@ -4077,20 +4275,18 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     return failed(502, "upstream_loop",
                                   "站点通道路由回环（%s），已换 %d 个号重试仍未恢复："
                                   "这是上游通道问题，账号没有被封，稍后重发即可。"
-                                  % (str(_http_upstream_error(exc.body).get("message")
-                                         or "")[:120], len(tried)))
+                                  % (str(detail.get("message") or "")[:120], len(tried)))
                 if (exc.status < 500 and _recovery_request_allowed(body)
                         and _is_relay_failure_body(exc.body)):
                     # 站点自己的中继坏了（它 → OpenAI 那一段），不是我们的请求
                     # 有问题，也不是这个号废了：换一个号（另一条通道）通常是纯收益。
                     logger.warning("星驰上游中继失败 status=%s account=%s，换号重试：%s",
-                                   exc.status, acc.id, str(exc.body)[:200])
+                                   exc.status, acc.id, diagnostic[:200])
                     await _thread_result(_account_action, xaccounts.cooldown, acc, 10,
                                          "upstream_relay_failed")
                     release()
                     if attempt < attempt_cap:
                         continue
-                    detail = _http_upstream_error(exc.body)
                     detail["code"] = "upstream_relay_failed"
                     return failed(502, "upstream_relay_failed",
                                   "站点中继失败（已换 %d 个号重试）：%s"
@@ -4115,15 +4311,25 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                         "星驰上游拒绝客户端指纹（client_not_allowed）：UA 版本落后于站点要求。"
                         "调 XINGCHI_CODEX_CLIENT_VERSION（当前 %s）后重启；"
                         "上游原文：%s",
-                        client.CODEX_CLIENT_VERSION, str(exc.body)[:160])
+                        client.CODEX_CLIENT_VERSION, diagnostic[:160])
                     return failed(
                         403, "client_not_allowed",
                         "上游要求最新版官方客户端指纹（当前 UA 版本 %s 已被判定为旧版/伪装版）。"
                         "调大 XINGCHI_CODEX_CLIENT_VERSION 并重启服务即可，不需要删号重建。"
                         % client.CODEX_CLIENT_VERSION)
                 return failed(exc.status if exc.status >= 400 else 502,
-                              "upstream_error", "upstream error", error=_http_upstream_error(exc.body))
+                              "upstream_error", "upstream error", error=detail)
+            except privacy.PrivacyBlocked as exc:
+                return failed(400 if native is not None else 422, "xingchi_privacy_blocked",
+                              "星驰出站隐私检查已拦截请求（" + str(exc) + "）。",
+                              typ="invalid_request_error")
+            except privacy.PrivacyModuleUnavailable:
+                return failed(503, "xingchi_privacy_unavailable", "星驰隐私模块不可用，已停止转发。")
             except CompactionBlocked as exc:
+                if protected and str(exc) == "stateful_history_unknown":
+                    return failed(422, "xingchi_privacy_blocked",
+                                  "续聊历史不可用（stateful_history_unknown），请重新发送完整历史。",
+                                  typ="invalid_request_error")
                 return failed(422, "compaction_unsupported", "无法安全折叠此请求（" + str(exc)
                               + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
             except ContextBudgetExceeded as exc:
@@ -4132,11 +4338,14 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                               typ="invalid_request_error")
             except Exception as exc:
                 observe.safe(observation, "transport_error", exc, stage="connect")
+                if protected and not isinstance(exc, (OSError, http.client.HTTPException)):
+                    logger.error("Xingchi gateway processing failed: %s", type(exc).__name__)
+                    return failed(500, "gateway_internal_error", "星驰网关处理请求失败。")
                 if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
                     return failed(504, "upstream_content_timeout", "上游连接超时，已停止重复提交。")
                 if resp is not None or not _recovery_request_allowed(body):
                     return failed(502, "upstream_transport_error", "上游连接中断，已停止重复提交。")
-                last_error = str(exc)[:160]
+                last_error = type(exc).__name__ if protected else str(exc)[:160]
                 # 借鉴 magpie 的预头连接恢复：响应头还没到就 RST/断开时，上游通常还没
                 # 开始生成。给一次 1.2s 后的补试（不罚号 3 分钟冷却、不占换号预算）；
                 # 只补一次，避免连续坏链路把请求拖成死循环。超时错误不重放。
@@ -4152,18 +4361,23 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     continue
                 if _egress_id:
                     await _thread_result(_egress_note, _egress_id, ok=False,
-                                         status=0, text=str(exc))
+                                         status=0, text=last_error if protected else str(exc))
                 await _thread_result(_account_action, xaccounts.cooldown, acc, 3, last_error)
                 release()
+                await close_owned()
                 continue
 
             await _thread_result(_account_action, xaccounts.mark_used, acc)
             fold_headers = _compaction_response_header(request_body, upstream_body)
-            usage_sink, response_state = {}, {}
-            # 这一轮真正发出去的 input（折叠后的那种）：终态到达时连同上游的
-            # `output` 一起记进状态垫片，下一轮 `previous_response_id` 才有得还原。
-            response_state["stateful_seed"] = upstream_body.get("input")
-            response_state["stateful_owner"] = stateful_owner
+            if native is not None:
+                fold_headers["X-MiraiHub-Privacy-Engine"] = "magpie"
+                if resp.native_writer.warned:
+                    fold_headers["X-MiraiHub-Privacy-Warning"] = "1"
+            usage_sink, response_state = {}, {"privacy_protected": protected}
+            if stateful_owner or not protected:
+                response_state.update(stateful_id=response_id, stateful_owner=stateful_owner,
+                                      stateful_binding=native.binding if native else None,
+                                      stateful_seed=upstream_body.get("input"))
             if not body.get("stream"):
                 def finish_balance_owned():
                     if response_state.get("balance_cleanup_submitted"):
@@ -4185,6 +4399,9 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     observe.safe(observation, "feed_response", raw)
                     out = await _thread_result(_aggregate, raw, body, mode, requested_model,
                                                usage_sink, response_state)
+                    if protected and response_state.get("error_kind") == ACTION_BLOCKED:
+                        out.status_code = 422
+                        out.headers["X-Should-Retry"] = "false"
                     balance_invalidated = _invalidate_balance_failure(acc.id, response_state, expected_identity=identity)
                     _clear_balance_failure_strikes_on_success(
                         acc.id, response_state, expected_identity=identity)
@@ -4284,10 +4501,33 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             release()
             await close_owned()
             observe.safe(observation, "finish", "eof")
+        if native is not None and native.call is not None:
+            await _await_cleanup(_thread_result(native.detach().close))
 
 
 async def dispatch(request, path: str):
     """Use the existing authentication interface before entering account selection."""
+    from admin.platform import outbound_privacy
+
+    scope = getattr(request, "scope", {})
+    privacy_mode = scope.get(outbound_privacy.SCOPE_MODE)
+    if path in ("/v1/responses", "/v1/chat/completions", "/v1/models"):
+        try:
+            if privacy_mode is None:
+                privacy_mode, options = await _thread_result(outbound_privacy.xingchi_policy)
+                scope[outbound_privacy.SCOPE_MAGPIE] = options
+            if privacy_mode != "debug":
+                privacy.require_provider()
+        except Exception:
+            return _err(503, "xingchi_privacy_unavailable", "星驰隐私模块不可用，已停止转发。",
+                        typ="server_error")
+        finally:
+            # A failed or cancelled read leaves the mode unknown. The request
+            # must still lose access to any diagnostic body captured earlier.
+            if privacy_mode != "debug":
+                from admin.observability.request_payload import suppress_current_body
+                suppress_current_body()
+
     if xswitch.disabled():
         # 平台总闸（见 switch.py）：不鉴权、不选号、不打上游，立刻给客户端
         # 一个可退避的答复 —— 而不是让它陪着等 45 秒的 TLS 握手超时。
@@ -4305,6 +4545,8 @@ async def dispatch(request, path: str):
     except shared.PlatformRejected as exc:
         return exc.openai()
     if path == "/v1/models":
+        if privacy_mode != "debug":
+            return await _models_response(key, protected=True)
         return await _models_response(key)
 
     if path == "/v1/balance":
@@ -4318,15 +4560,21 @@ async def dispatch(request, path: str):
         rows = await _thread_result(_session_call, balance_rows)
         return JSONResponse(content={"object": "balance", "accounts": rows})
 
-    body = await _body_of(request)
-    if not body.get("input") and not body.get("messages"):
-        return _err(400, "invalid_request", "empty input", typ="invalid_request_error")
-
-    if path == "/v1/responses":
-        return await _forward(request, path, body, mode="responses", api_key=key)
-    if path == "/v1/chat/completions":
-        return await _forward(request, path, body, mode="chat", api_key=key)
-    return _err(404, "not_found", f"unsupported path {path}")
+    if path not in ("/v1/responses", "/v1/chat/completions"):
+        return _err(404, "not_found", f"unsupported path {path}")
+    try:
+        body = await _body_of(request, protected=privacy_mode != "debug")
+        if not isinstance(body, dict) or not (body.get("input") or body.get("messages")):
+            return _err(400, "invalid_request", "empty input", typ="invalid_request_error")
+        mode = "responses" if path == "/v1/responses" else "chat"
+        if privacy_mode == "debug":
+            return await _forward(request, path, body, mode=mode, api_key=key)
+        return await _forward(request, path, body, mode=mode, api_key=key, privacy_mode=privacy_mode)
+    except privacy.PrivacyBlocked as exc:
+        return _err(422, "xingchi_privacy_blocked", "星驰出站隐私检查已拦截请求（" + str(exc) + "）。",
+                    typ="invalid_request_error")
+    except privacy.PrivacyModuleUnavailable:
+        return _err(503, "xingchi_privacy_unavailable", "星驰隐私模块不可用，已停止转发。")
 
 
 validate_compaction_api()

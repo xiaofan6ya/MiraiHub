@@ -375,6 +375,9 @@ def _upsert(plugin_id: str, **fields) -> dict:
     from admin.models import PlatformPlugin
 
     with _db() as db:
+        if plugin_id == "xingchi_privacy" and fields.get("enabled"):
+            from admin.platform.outbound_privacy import check_workbuddy_masks
+            check_workbuddy_masks(db)
         row = db.query(PlatformPlugin).filter(PlatformPlugin.id == plugin_id).first()
         if row is None:
             row = PlatformPlugin(id=plugin_id)
@@ -454,6 +457,13 @@ def list_plugins() -> list[dict]:
         is_builtin = pid in builtin_set
         is_installed = pid in installed_set
         manifest = state.get("manifest") or {}
+        if not manifest and is_builtin and not is_installed:
+            manifest_path = builtin_dir() / pid / MANIFEST_NAME
+            try:
+                manifest = parse_manifest(json.loads(
+                    manifest_path.read_text(encoding="utf-8"))).to_dict()
+            except (OSError, ValueError, TypeError):
+                manifest = {}
         items.append({
             "id": pid,
             "name": manifest.get("name") or pid,
@@ -805,7 +815,7 @@ def uninstall(plugin_id: str, *, force: bool = False) -> dict:
 
 
 def set_enabled(plugin_id: str, enabled: bool) -> dict:
-    """启停插件。**下次启动**才真正生效（被停用的插件连 import 都不会发生）。
+    """启停插件。出站隐私即时生效，其余平台包在下次启动时生效。
 
     要「立刻不参与调度」请用网关层的禁用开关（`/api/gateway/disable`）——
     那是运行期即时生效、且账号仍可管理的另一套开关。"""
@@ -818,6 +828,13 @@ def set_enabled(plugin_id: str, enabled: bool) -> dict:
     # 记下来源：否则给内建平台切开关时会留下一行 `source=zip`，看起来像第三方插件。
     row = _upsert(pid, enabled=1 if enabled else 0,
                   source="builtin" if builtin else "zip")
+    if pid == "xingchi_privacy":
+        from admin.platform import loader
+        try:
+            loader.set_privacy_enabled(enabled)
+        except Exception:
+            raise PluginError("隐私模块加载失败，已开启保护的平台将暂停转发。") from None
+        return {"plugin": row, "restart_required": False}
     logger.info("插件 %s 已%s（重启后生效）", pid, "启用" if enabled else "停用")
     return {"plugin": row, "restart_required": True}
 

@@ -1116,7 +1116,9 @@ def test_minimal_dependency_consumers_and_dispatch_auth_interface(h):
         def list_accounts(db, key=None):
             consumed.append(('balance', key))
             return native_list(db, key=key)
+        from admin.platform import outbound_privacy
         with h.mp.context() as patch:
+            patch.setattr(outbound_privacy, 'xingchi_policy', lambda: ('debug', None))
             patch.setattr(shared, 'authenticate', authenticate)
             patch.setattr(gw, '_forward', forward)
             patch.setattr(gw, '_models_response', models)

@@ -1,0 +1,11 @@
+# Upstream Magpie uses Go's internal-package convention.
+!/internal/
+!/internal/**
+
+# Local builds should stay outside the source tree.
+/magpie
+/magpie.exe
+/magpie-redact
+/magpie-redact.exe
+/*.test
+/*.test.exe

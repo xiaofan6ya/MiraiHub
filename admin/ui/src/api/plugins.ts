@@ -9,10 +9,55 @@
  *   DELETE /api/plugins/{id}           卸载（?force=1 允许带账号卸载）
  *   GET    /api/plugins/{id}/pack      打包成 zip 下载
  *
- * 装卸启停**都要重启才生效**（平台包是进程级模块），接口一律回
- * `restart_required: true`。
+ * 平台包的启停需要重启。出站隐私模块即时生效，保留各平台选择。
  */
 import { http } from './http'
+
+export type PrivacyMode = 'normal' | 'strict' | 'off'
+export type PrivacyActions = Record<string, 'warn' | 'block'>
+export interface PrivacyTarget {
+  platform: string
+  label: string
+  enabled: boolean
+  mode: PrivacyMode
+  engine?: 'magpie'
+  panel?: boolean
+  kinds?: string[]
+  actions?: PrivacyActions
+}
+export interface PrivacyState {
+  enabled: boolean
+  available?: boolean
+  platforms: PrivacyTarget[]
+}
+export interface PrivacySample {
+  platform: string
+  mode: PrivacyMode | 'debug'
+  before: string
+  after: string
+  credential_blocked: boolean
+  engine?: 'magpie'
+  credential_action?: 'mask' | 'warn' | 'block' | 'off'
+  sample_blocked?: boolean
+  tool_restored?: boolean
+}
+const privacyPath = '/api/plugins/xingchi_privacy/settings'
+
+export function previewPrivacy(platform: string, signal: AbortSignal): Promise<PrivacySample> {
+  return http<PrivacySample>('GET', '/api/plugins/xingchi_privacy/preview/' + encodeURIComponent(platform), { signal })
+}
+
+export function getPrivacy(signal?: AbortSignal): Promise<PrivacyState> {
+  return http<PrivacyState>('GET', privacyPath, { signal })
+}
+
+export function savePrivacy(
+  platform: string, enabled: boolean, mode: PrivacyMode, actions?: PrivacyActions,
+): Promise<PrivacyTarget> {
+  // Leaving actions out preserves the saved policy. An empty map resets every category to masking.
+  const body = actions === undefined ? { enabled, mode } : { enabled, mode, actions }
+  return http<PrivacyTarget>('PUT', privacyPath + '/' + encodeURIComponent(platform), { body })
+}
 
 export interface PluginItem {
   id: string
@@ -37,7 +82,7 @@ export interface PluginItem {
 export interface PluginMutation {
   plugin?: Record<string, unknown>
   id?: string
-  /** 卸载是立即生效的（false）；安装/启停需要重启。 */
+  /** 卸载和隐私模块启停即时生效。其他平台的安装或启停需要重启。 */
   restart_required: boolean
   removed_accounts_warning?: number
   /** 卸载时清掉的运行时数据条数。 */

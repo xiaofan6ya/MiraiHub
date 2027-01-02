@@ -179,7 +179,26 @@ def _mask_error_response(exc: MaskError, anthropic: bool = False) -> JSONRespons
                         headers={"Retry-After": "5", "X-Should-Retry": "false"})
 
 
-def _mask_body(chat_body: dict) -> dict:
+class _RequestMaskValues:
+    """Only restore placeholders issued to this request. Keep the shared table's TTL and limits."""
+
+    def __init__(self, source):
+        self.source = source
+        self.issued = set()
+
+    def placeholder(self, kind, value):
+        token = self.source.placeholder(kind, value)
+        self.issued.add(token)
+        return token
+
+    def value_of(self, token):
+        return self.source.value_of(token) if token in self.issued else None
+
+    def __len__(self):
+        return len(self.issued)
+
+
+def _mask_body(chat_body: dict, *, request: Request | None = None) -> dict:
     """请求侧遮罩。**必须在任何改写正文的步骤之后、发上游之前**。
 
     位置很讲究：要在 ``_normalize_harness_body`` / ``_desensitize_chat_body``
@@ -195,57 +214,95 @@ def _mask_body(chat_body: dict) -> dict:
     一次可重试的临时拒绝。
     """
     if not (_MASKING_AVAILABLE and _masking is not None):
-        return chat_body
-    cfg = _masking.current_config()
-    if not cfg["enabled"]:
+        if request is not None and settings.MASK_ENABLED:
+            raise MaskError("遮罩模块不可用")
         return chat_body
     try:
+        cfg = _masking.current_config()
+        if not cfg["enabled"]:
+            if request is not None and settings.MASK_ENABLED:
+                raise MaskError("遮罩配置不可用")
+            return chat_body
+    except Exception:
+        raise MaskError("遮罩配置不可用") from None
+    try:
+        values = _RequestMaskValues(_masking.current_source())
         out = _masking.mask_body(
-            chat_body, _masking.current_source(), cfg["kinds"],
-            cfg["extra_words"], cfg["allow"])
-        _logger.info("占位符遮罩生效（值表 %d 条）", len(_masking.current_source()))
+            chat_body, values, cfg["kinds"], cfg["extra_words"], cfg["allow"])
+        if request is not None:
+            request.scope["_mh_mask_values"] = values
+        _logger.info("占位符遮罩生效（本次 %d 条）", len(values))
         return out
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         if cfg["on_fail"] == "pass":
-            _logger.warning("占位符遮罩失败，按原样发送（MASK_ON_FAIL=pass）：%s", exc)
+            _logger.warning("占位符遮罩失败，按原样发送（MASK_ON_FAIL=pass）")
             return chat_body
         # block：把请求拦下。原样发出的后果正是这个功能本来要防的事。
-        _logger.error("占位符遮罩失败，请求已拦下（MASK_ON_FAIL=block）：%s", exc)
-        raise MaskError(str(exc)) from exc
+        _logger.error("占位符遮罩失败，请求已拦下（MASK_ON_FAIL=block）")
+        raise MaskError("遮罩处理失败") from None
 
 
-def _mask_body_or_error(chat_body: dict, anthropic: bool = False):
+def _platform_masked(request: Request | None) -> bool:
+    """Only dispatch can set this flag. An HTTP header cannot turn masking off."""
+    if request is None:
+        return False
+    from admin.platform.outbound_privacy import SCOPE_MODE
+
+    return request.scope.get(SCOPE_MODE) in ("normal", "strict")
+
+
+def _mask_body_or_error(chat_body: dict, anthropic: bool = False, *, request: Request | None = None):
     """``_mask_body`` 的安全包装：成功回 ``(body, None)``，拦截回 ``(None, 响应)``。
 
     三个端点都写成 ``body, err = _mask_body_or_error(body); if err: return err``。
     比在每个端点里 try/except 更短，也避免三处漏一处。
     """
+    # 平台 normal/strict 会生成不可逆占位符。与可逆遮罩叠加会丢失原值，
+    # 也不能静默停用任一方的检查。仅检查凭据的 off 仍可搭配可逆遮罩。
+    if _platform_masked(request):
+        if not settings.MASK_ENABLED:
+            return chat_body, None
+        error = {"error": {
+            "type": "invalid_request_error", "code": "outbound_privacy_conflict",
+            "message": "WorkBuddy 同时开启了可逆遮罩和平台脱敏。请将平台脱敏改为仅检查凭据，"
+                       "或关闭可逆遮罩（MASK_ENABLED）。本次请求未转发。",
+        }}
+        if anthropic:
+            error["type"] = "error"
+        return None, JSONResponse(content=error, status_code=409, headers={"X-Should-Retry": "false"})
     try:
-        return _mask_body(chat_body), None
+        return _mask_body(chat_body, request=request), None
     except MaskError as exc:
         return None, _mask_error_response(exc, anthropic)
 
 
-async def _restoring(source):
+def _restore_nonstream(payload, request: Request):
+    """Responses and Messages aggregate JSON directly, bypassing the SSE restorer."""
+    values = request.scope.get("_mh_mask_values")
+    return _masking.restore_json(payload, values) if values else payload
+
+
+async def _restoring(source, *, request: Request | None = None):
     """把上游产出的文本里的占位符换回原值。
 
-    这是响应侧的**唯一**入口：所有出网关的字节都从这里过，避免「流式还原了、
-    非流式没还原」这种半途而废（那会让客户端拿到写着 ``{{API_KEY_x}}`` 的
-    工具参数，模型下一轮再把它当真值传回来）。
+    三个流式端点和 Chat 非流式聚合走这里。Responses 和 Messages 的
+    非流式路径直接组装 JSON，由 ``_restore_nonstream`` 处理。
 
     ``Restorer`` 会扣住可能是占位符前缀的尾部，所以**必须**在流结束时调用
     ``flush()`` —— 否则最后不到一个占位符长度的正文永远发不出去。
     用 ``finally`` 保证即使生成器被提前关闭（客户端断开）也会吐净。
     """
-    if not (_MASKING_AVAILABLE and _masking is not None):
+    # 使用本次请求签发过的占位符。流式期间管理员修改开关只影响后续请求。
+    values = None
+    if request is not None:
+        values = request.scope.get("_mh_mask_values")
+    elif _MASKING_AVAILABLE and _masking is not None and _masking.current_config()["enabled"]:
+        values = _masking.current_source()
+    if values is None or (request is not None and not values):
         async for chunk in source:
             yield chunk
         return
-    if not _masking.current_config()["enabled"]:
-        async for chunk in source:
-            yield chunk
-        return
-    restorer = _masking.Restorer(_masking.current_source())
+    restorer = _masking.Restorer(values)
     try:
         async for chunk in source:
             if not chunk:
@@ -3424,7 +3481,7 @@ async def chat_completions(
     body = _desensitize_chat_body(body)
     # 可逆占位符遮罩：必须在脱敏/归一之后（它们会改写正文），发上游之前。
     # 默认关闭；MASK_ON_FAIL=block 时遮罩失败会拦下请求并回 503。
-    body, mask_err = _mask_body_or_error(body)
+    body, mask_err = _mask_body_or_error(body, request=request)
     if mask_err is not None:
         return mask_err
 
@@ -3969,14 +4026,14 @@ async def chat_completions(
         # _restoring 包在 _stream 之外（而不是里面）：_stream 内部要拿上游原文
         # 做「200 包着的错误」判定，还原会破坏那个判定。放在这里出网关的字节
         # 已经确认是正文了。
-        return await _stream_response(_restoring(_stream()))
+        return await _stream_response(_restoring(_stream(), request=request))
 
     # 非流式：复用同一套号池状态机，但把上游 SSE 聚合成单个 chat.completion。
     # 上游只支持流式，所以「非流式」在本网关里意味着「内部聚合」而非
     # 「向上游要非流式」—— 这也正是 admin 侧长期把 SSE 原样吐给
     # stream:false 调用方的原因，属于必须修的协议违约。
     agg_out = ""
-    async for chunk in _restoring(_stream(aggregate=True)):
+    async for chunk in _restoring(_stream(aggregate=True), request=request):
         agg_out = chunk
     if not agg_out:
         _st, _payload = _client_error_payload(
@@ -4084,7 +4141,7 @@ async def responses_proxy(
     # 与 /v1/messages 同一套 harness 脱敏（OpenAI Responses 也要过这道过滤）。
     chat_body = _desensitize_chat_body(chat_body)
     # 可逆占位符遮罩（响应侧在 _stream 出口还原）
-    chat_body, mask_err = _mask_body_or_error(chat_body)
+    chat_body, mask_err = _mask_body_or_error(chat_body, request=request)
     if mask_err is not None:
         return mask_err
 
@@ -4220,7 +4277,7 @@ async def responses_proxy(
                                           cached_tokens=cost_info["cached_tokens"],
                                           seq=seq, ttfb_ms=ttfb_ms, latency_ms=latency_ms,
                                           error_kind="success")
-                            return JSONResponse(content=obj)
+                            return JSONResponse(content=_restore_nonstream(obj, request))
                     except GatewayRejected:
                         raise
                     except Exception as e:
@@ -4487,7 +4544,7 @@ async def responses_proxy(
                 sess_i.close()
             await _blocking_call(db2.close)
 
-    return await _stream_response(_restoring(_stream()))
+    return await _stream_response(_restoring(_stream(), request=request))
 
 
 @router.post("/v1/messages")
@@ -4555,7 +4612,7 @@ async def anthropic_messages(
     # Claude Code 的真实请求基本发不出去（简单 hello 测试却会通过，很容易误判）。
     chat_body = _desensitize_chat_body(chat_body)
     # 可逆占位符遮罩（响应侧在 _stream 出口还原）
-    chat_body, mask_err = _mask_body_or_error(chat_body, anthropic=True)
+    chat_body, mask_err = _mask_body_or_error(chat_body, anthropic=True, request=request)
     if mask_err is not None:
         return mask_err
 
@@ -4726,7 +4783,7 @@ async def anthropic_messages(
                                           cached_tokens=cost_info["cached_tokens"],
                                           seq=seq, ttfb_ms=ttfb_ms, latency_ms=latency_ms,
                                           error_kind="success")
-                            return JSONResponse(content=msg_obj)
+                            return JSONResponse(content=_restore_nonstream(msg_obj, request))
                     except GatewayRejected:
                         raise
                     except Exception as e:
@@ -5009,7 +5066,7 @@ async def anthropic_messages(
                 sess_i.close()
             await _blocking_call(db2.close)
 
-    return await _stream_response(_restoring(_stream()), anthropic=True)
+    return await _stream_response(_restoring(_stream(), request=request), anthropic=True)
 
 
 @router.post("/v1/messages/count_tokens")

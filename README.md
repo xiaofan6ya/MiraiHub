@@ -124,6 +124,45 @@ python admin/platform/skill/scripts/verify_platform.py  # 接入后验收
 
 ## 特色功能
 
+### 出站隐私
+
+在 **平台管理 → 出站隐私** 中单独启用需要保护的平台。新安装的各平台默认关闭，关闭总开关会暂停所有平台的保护并保留配置。启用前可用虚构内容试用，试用文本和规则会提交到本机部署的管理服务，不发往推理上游。
+
+| 控制台选项 | 接口值 | 行为 |
+| --- | --- | --- |
+| 关闭 | `enabled=false` | 停用本模块，保留上次档位。内部模式为 `debug` |
+| 基础保护 | `off` | 检查凭据等高风险文本 |
+| 普通 | `normal` | 增加常见联系方式等个人信息规则 |
+| 严格 | `strict` | 扩大识别范围，更容易误判代码、路径和业务编号 |
+
+- 保护按实际路由生效。星驰先在本地恢复可用的会话历史，再检查消息和工具结果。其他平台检查出站前的协议请求体，不提供星驰专用的多轮映射。
+- WorkBuddy 原有可逆遮罩（`MASK_ENABLED`）可与基础保护配合。普通或严格档与可逆遮罩互斥，暂停模块时也检查已选的档位。平台设置和重新启用模块遇到冲突会返回 HTTP 409，运行配置批量保存会在 `errors.MASK_ENABLED` 报错。冲突项保持原值。请选择基础保护或关闭可逆遮罩。若升级或更改环境变量后出现旧配置冲突，推理请求仍返回 HTTP 409（`outbound_privacy_conflict`）并停止转发，不会自动降级。
+- 星驰可选用[本地 Magpie 程序](tools/magpie-redact/README.md)。把 `XINGCHI_MAGPIE_BIN` 设为已编译程序的绝对路径后重启，在平台面板里配置分类动作、词表和规则。**警告会原样发送匹配文本**，需要保密时应选遮盖或拦截。规则导出文件含明文，需妥善保存。
+- 映射按调用方和会话隔离。多个子会话共用父会话时，请为它们提供各自稳定的线程或子会话标识。映射只留在网关进程内，重启、超时回收或切换策略后，部分续写需要重新提供上下文。工具参数只有在通过结构校验和相应还原检查后才会交付。转发前若必需的引擎或规则不可用，网关会停止转发，返回 HTTP 503 和可读的错误信息。错误码为 `xingchi_privacy_unavailable` 或 `outbound_privacy_unavailable`。
+- 本模块检查文本，不会对图片做 OCR、遮挡像素或识别所有附件内容。脱敏后的上下文仍可能包含可识别信息。开启保护时，网关请求诊断缓存只保留元数据。反向代理、调试工具及第三方平台日志需分别配置。
+- 可选的 `XINGCHI_MAGPIE_HISTORY` 指向私有目录下的独立 SQLite 文件，记录命中类别、动作、时间及计数，不保存试用原文或还原映射。未设置时统计不可用。不要把统计文件、规则导出或程序二进制提交到仓库。
+
+#### 从源码构建可选的星驰脱敏程序
+
+仓库已收录 [Magpie 固定提交](https://github.com/yetone/magpie/tree/e004e9cb47af3602f4cc5a61962a393b86552b27) 的 53 个文件。可在装有项目测试依赖的环境中，从仓库根目录运行以下命令，逐个对照 [upstream.json](tools/magpie-redact/upstream.json) 中的 Git 对象编号。校验无需 Go 或联网。
+
+```sh
+python -m pytest -q tests/test_xingchi_magpie_worker.py::test_vendored_sources_match_the_pinned_git_blobs
+```
+
+使用 Go 1.26 或更高版本，从仓库根目录构建本地程序。
+
+```sh
+cd tools/magpie-redact
+export CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off
+go mod download golang.org/x/net
+go mod verify
+go test -mod=readonly ./...
+go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w' -o magpie-redact .
+```
+
+[构建和验证说明](tools/magpie-redact/README.md) 包含 Windows PowerShell 命令、离线依赖准备和分发许可。运行时无需安装 Go。
+
 ### 🛡 风控哨兵
 
 实时盯住每一个账号的失败信号，**在账号被封之前先撤**。

@@ -1,0 +1,9 @@
+{
+  "id": "xingchi_privacy",
+  "name": "星驰隐私 · 出站脱敏",
+  "version": "2.0.0",
+  "description": "按推理平台独立配置出站脱敏，支持星驰多轮历史与工具回包检查",
+  "author": "MiraiHub",
+  "requires_gateway": ">=1.8.0",
+  "platform_ids": []
+}

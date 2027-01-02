@@ -94,6 +94,17 @@ collect_ignore = [
 ]
 
 
+@pytest.fixture
+def gateway_schema():
+    """Set up just the two policy tables consulted by the ASGI gateway."""
+    from admin.db import engine
+    from admin.models import PlatformPlugin, SystemSetting
+
+    assert engine.url.database and Path(engine.url.database).resolve().parent == _TEST_STATE.resolve()
+    for table in (PlatformPlugin.__table__, SystemSetting.__table__):
+        table.create(engine, checkfirst=True)
+
+
 @pytest.fixture(autouse=True)
 def _deployment_env_isolation():
     """每个用例前后都回到「没开任何设备身份开关」的状态。"""

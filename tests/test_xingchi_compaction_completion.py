@@ -67,7 +67,7 @@ def policy(monkeypatch):
 
 
 @pytest.fixture
-def transport(monkeypatch):
+def transport(monkeypatch, gateway_schema):
     state = SimpleNamespace(sent=[], held=0, opened=[], bills=[])
     monkeypatch.setattr(g, "SessionLocal", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(g.shared, "authenticate", lambda *_a, **_k: None)

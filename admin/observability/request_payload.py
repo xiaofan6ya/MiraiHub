@@ -165,6 +165,54 @@ def clear():
     return status()
 
 
+class _Snapshot(dict):
+    """Keep a request-local ownership reference out of the public envelope."""
+    __slots__ = ("published",)
+
+
+def _drop_bodies(data):
+    data['envelope_only'] = True
+    for part in (data['ingress'], *data['upstream']):
+        if '_raw_body' in part:
+            part.pop('_raw_body')
+            part['body_cached_bytes'] = 0
+        if 'body_available' in part:
+            part['body_available'] = False
+
+
+def _size_of(data):
+    bodies = sum(len(part.get('_raw_body', b'')) for part in (data['ingress'], *data['upstream']))
+    return bodies + len(json.dumps(_public(data, False), ensure_ascii=False).encode('utf-8'))
+
+
+def suppress_current_body():
+    """Erase active, detached and previously published bodies for this request."""
+    global _active_bytes, _bytes
+    record = current.get()
+    if record is None:
+        return
+    with _lock:
+        record['_capture_body_suppressed'] = True
+        record['_capture_enabled'] = False
+        _active_bytes = max(0, _active_bytes - record.pop('_capture_bytes', 0))
+        data = record.get('_request_capture')
+        if data is not None:
+            _drop_bodies(data)
+        pending = _detached.get(record.get('id'))
+        if pending is not None:
+            _drop_bodies(pending[1])
+        published = record.pop('_capture_published', None)
+        for log_id in published or ():
+            entry = _entries.get(log_id)
+            if entry is None or getattr(entry[1], 'published', None) is not published:
+                continue  # evicted or the log id has been reused
+            expires, cached, previous = entry
+            _drop_bodies(cached)
+            size = _size_of(cached)
+            _entries[log_id] = (expires, cached, size)
+            _bytes += size - previous
+
+
 def safe_headers(headers):
     allowed = {'content-type', 'content-length', 'user-agent', 'accept',
                'accept-encoding', 'x-request-id', 'anthropic-version', 'anthropic-beta'}
@@ -207,8 +255,8 @@ def capture(headers, raw_body=None):
     record = current.get()
     if record is None:
         return
-    enabled = _enabled_now()
     with _lock:
+        enabled = _enabled_now() and not record.get('_capture_body_suppressed')
         data = record.get('_request_capture')
         if data is None:
             if record.get('_capture_generation') not in (None, _generation):
@@ -220,10 +268,10 @@ def capture(headers, raw_body=None):
                     'upstream': [], 'upstream_omitted': 0}
             record['_request_capture'] = data
         record['_capture_enabled'] = enabled
-    if enabled and raw_body is not None and 'body_bytes' not in data['ingress']:
-        record.setdefault('_capture_generation', _generation)
-        data['ingress'].update(_body(record, raw_body))
-        data['envelope_only'] = False
+        if enabled and raw_body is not None and 'body_bytes' not in data['ingress']:
+            record.setdefault('_capture_generation', _generation)
+            data['ingress'].update(_body(record, raw_body))
+            data['envelope_only'] = False
 
 
 def capture_body(raw, total_bytes=None):
@@ -236,17 +284,18 @@ def capture_body(raw, total_bytes=None):
     record = current.get()
     if record is None:
         return
-    data = record.get('_request_capture')
-    if data is None or 'body_bytes' in data['ingress']:
-        return
-    if not _enabled_now():
-        return
-    info = _body(record, raw or b'')
-    if total_bytes is not None and int(total_bytes) > len(raw or b''):
-        info['body_bytes'] = int(total_bytes)
-        info['body_truncated'] = True
-    data['ingress'].update(info)
-    data['envelope_only'] = False
+    with _lock:
+        data = record.get('_request_capture')
+        if data is None or 'body_bytes' in data['ingress']:
+            return
+        if record.get('_capture_body_suppressed') or not _enabled_now():
+            return
+        info = _body(record, raw or b'')
+        if total_bytes is not None and int(total_bytes) > len(raw or b''):
+            info['body_bytes'] = int(total_bytes)
+            info['body_truncated'] = True
+        data['ingress'].update(info)
+        data['envelope_only'] = False
 
 
 def capture_upstream(request):
@@ -258,58 +307,65 @@ def capture_upstream(request):
     data = record.get('_request_capture') if record else None
     if data is None:
         return None
-    if len(data['upstream']) >= 12:
-        data['upstream_omitted'] += 1
-        return None
-    enabled = _enabled_now()
-    try:
-        raw = request.content if enabled else None
-    except Exception:
-        raw = None
     url = str(request.url.copy_with(query=None, username=None, password=None))
-    item = {'attempt': len(data['upstream'])+1, 'method': request.method,
-            'url': url, 'query_keys': list(request.url.params.keys()),
-            'account_id': record.get('last_account_id'),
-            'headers': safe_headers(request.headers), 'dispatch_at': None,
-            'http_status': None, 'body_available': raw is not None}
-    if raw is not None:
-        item.update(_body(record, raw))
-    data['upstream'].append(item)
-    return item
+    headers = safe_headers(request.headers)
+    with _lock:
+        if record.get('_request_capture') is not data:
+            return None
+        if len(data['upstream']) >= 12:
+            data['upstream_omitted'] += 1
+            return None
+        enabled = _enabled_now() and not record.get('_capture_body_suppressed')
+        try:
+            raw = request.content if enabled else None
+        except Exception:
+            raw = None
+        item = {'attempt': len(data['upstream'])+1, 'method': request.method,
+                'url': url, 'query_keys': list(request.url.params.keys()),
+                'account_id': record.get('last_account_id'),
+                'headers': headers, 'dispatch_at': None,
+                'http_status': None, 'body_available': raw is not None}
+        if raw is not None:
+            item.update(_body(record, raw))
+        data['upstream'].append(item)
+        return item
 
 
 
 def store(log_id):
     global _bytes
     record = current.get()
-    data = record.get('_request_capture') if record else None
-    generation = None
-    if data is None and record is not None:
-        # 迟到记账：`release()` 已经把捕获转走了，这里取回来。
-        picked = _take_detached(record)
-        if picked is not None:
-            generation, data = picked
-    if data is None or not log_id:
-        logger.debug('request capture missing for usage %s (record=%s)',
-                     log_id, record is not None)
-        return
-    # Freeze only the small mutable metadata. Body bytes are immutable and
-    # shared with the request until cleanup, with no full JSON serialization.
-    data = {**data, 'ingress': dict(data['ingress']),
-            'upstream': [{**item, 'upload': dict(item.get('upload', {}))}
-                         for item in data['upstream']]}
-    size = sum(len(part.get('_raw_body', b'')) for part in [data['ingress'], *data['upstream']])
-    size += len(json.dumps(_public(data, False), ensure_ascii=False).encode('utf-8'))
-    if size > MAX_CACHE_BYTES:
+    if record is None or not log_id:
         return
     with _lock:
-        # 代次判定必须覆盖**两条**路径：请求内记账与迟到记账。
-        # 中转区带的是「落进中转站那一刻的代次」，`clear()` 之后它已经过期，
-        # 迟到的 store() 不能把旧正文写回缓存（那等于 clear 没生效）。
-        if generation is None:
-            generation = record.get('_capture_generation')
+        data = record.get('_request_capture')
+        generation = record.get('_capture_generation')
+        if data is None:
+            picked = _take_detached(record)
+            if picked is None:
+                return
+            generation, data = picked
         if generation != _generation:
             return
+        data = _Snapshot(data, ingress=dict(data['ingress']),
+                         upstream=[{**item, 'upload': dict(item.get('upload', {}))}
+                                   for item in data['upstream']])
+    # Serialization runs without blocking all the other requests. Suppression
+    # may have run in the meantime, so re-check before publishing a copy.
+    size = _size_of(data)
+    with _lock:
+        if generation != _generation:
+            return
+        if record.get('_capture_body_suppressed'):
+            _drop_bodies(data)
+            size = _size_of(data)
+        if size > MAX_CACHE_BYTES:
+            return
+        if not record.get('_capture_body_suppressed') and any(
+                '_raw_body' in part for part in (data['ingress'], *data['upstream'])):
+            data.published = record.setdefault('_capture_published', [])
+            if log_id not in data.published:
+                data.published.append(log_id)
         _prune()
         previous = _entries.pop(log_id, None)
         if previous:
@@ -323,8 +379,9 @@ def store(log_id):
 
 def _part_public(part, include_body):
     result = {key: value for key, value in part.items() if key != '_raw_body'}
-    if include_body and '_raw_body' in part:
-        result['body'] = part['_raw_body'].decode('utf-8', errors='ignore')
+    raw = part.get('_raw_body') if include_body else None
+    if raw is not None:
+        result['body'] = raw.decode('utf-8', errors='ignore')
     return result
 
 
@@ -406,14 +463,11 @@ def _take_detached(record):
 
 def release(record):
     global _active_bytes
-    generation = record.get('_capture_generation')
     with _lock:
+        generation = record.pop('_capture_generation', None)
         _active_bytes = max(0, _active_bytes-record.pop('_capture_bytes', 0))
-    data = record.pop('_request_capture', None)
-    if data is not None:
-        # 记账可能还没跑（取消/断开时 `asyncio.shield` 让它在后台继续），
-        # 所以不能就地丢掉 —— 转存到中转站，`store()` 迟到时还能取到。
-        # 代次一起带走：中转站里的数据必须知道自己属于哪一代。
-        _detach(record, data, generation)
-    record.pop('_capture_enabled', None)
-    record.pop('_capture_generation', None)
+        data = record.pop('_request_capture', None)
+        if data is not None and generation == _generation:
+            # Atomic handoff to delayed billing after cancellation.
+            _detach(record, data, generation)
+        record.pop('_capture_enabled', None)

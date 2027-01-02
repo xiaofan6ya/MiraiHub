@@ -178,6 +178,26 @@ docs/**
 # 但**锁真实 bug 的回归用例必须入库**，否则改动静默把它吞掉时毫无知觉。
 !tests/
 tests/*
+# Outbound privacy and the optional local Magpie worker
+!tests/test_outbound_privacy.py
+!tests/test_outbound_privacy_capture.py
+!tests/test_magpie_panel.py
+!tests/test_magpie_panel_history.py
+!tests/test_xingchi_magpie.py
+!tests/test_xingchi_magpie_settings.py
+!tests/test_xingchi_magpie_worker.py
+!tests/test_xingchi_privacy.py
+!tests/test_xingchi_gateway_privacy_retry.py
+!tests/test_xingchi_gateway_privacy_upgrade.py
+!tests/test_xingchi_privacy_contacts.py
+!tests/test_xingchi_privacy_coverage.py
+!tests/test_xingchi_privacy_modes.py
+!tests/test_xingchi_privacy_progress.py
+!tests/test_xingchi_privacy_receipts.py
+!tests/test_xingchi_privacy_source_context.py
+!tests/test_xingchi_privacy_v2_gateway.py
+!tests/test_xingchi_response_privacy.py
+!tests/test_xingchi_current_tool_redaction.py
 # 包初始化文件必须入库：两个用例写着 `from tests import assert_test_database`
 !tests/__init__.py
 !tests/gateway_contract_baseline.txt
@@ -332,6 +352,7 @@ admin/platform/marvis/gateway.py.bak-*
 # tools/ 目录：只放行与「跑起来」直接相关的脚本，
 # 逆向分析脚本（probe_* / hook_* / find_* / disasm_* 等）留在本地。
 tools/*
+!tools/magpie-redact/
 !tools/uskey_sign_service.py
 !tools/sync_vendor_dll.py
 !tools/set_safe_context_limits.py

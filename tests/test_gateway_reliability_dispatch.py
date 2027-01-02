@@ -33,6 +33,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 _TMP_DB = Path(tempfile.gettempdir()) / ("dispatch_reliability_%d.db" % os.getpid())
 os.environ.setdefault("ADMIN_DATABASE_URL", "sqlite:///" + str(_TMP_DB))
 
@@ -169,6 +171,7 @@ def _fake_traffic_modules():
 # ---------------------------------------------------------------------------
 # A. dispatch 异常重试
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("gateway_schema")
 class DispatchExceptionRetryTests(unittest.TestCase):
     """平台内部异常后，候选循环必须立刻返回，不再换平台重放。"""
 
@@ -374,6 +377,7 @@ class MarvisIncrementalBodyLimitTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # E. 空 body 回放 + declared/chunked 上限契约
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("gateway_schema")
 class EmptyBodyReplayAndCapContractTests(unittest.TestCase):
     """预读成功（**包括 b""**）就必须回放；declared 超 cap 与 chunked 超 cap 契约不同。"""
 

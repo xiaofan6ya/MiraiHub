@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 RESPONSE_TERMINALS = frozenset({
     "response.completed", "response.incomplete", "response.failed", "response.cancelled",
@@ -34,7 +35,8 @@ def terminal_status(event: dict) -> str | None:
 class SSEDecoder:
     """Incrementally decode data objects across UTF-8, CR/LF and read boundaries."""
 
-    def __init__(self, *, max_event_bytes: int = MAX_EVENT_BYTES):
+    def __init__(self, *, max_event_bytes: int = MAX_EVENT_BYTES,
+                 loads: Callable[[str], object] = json.loads):
         self.buffer = bytearray()
         self.data: list[bytes] = []
         self.event_bytes = 0
@@ -43,6 +45,7 @@ class SSEDecoder:
         self.received_bytes = 0
         self.consumed_bytes = 0
         self.max_event_bytes = max_event_bytes
+        self.loads = loads
 
     def _dispatch(self):
         payload = b"\n".join(self.data)
@@ -51,7 +54,7 @@ class SSEDecoder:
         if not payload.strip() or payload.strip() == b"[DONE]":
             return None
         try:
-            event = json.loads(payload.decode("utf-8"))
+            event = self.loads(payload.decode("utf-8"))
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise SSEProtocolError("upstream SSE contains invalid JSON/UTF-8") from exc
         if not isinstance(event, dict):

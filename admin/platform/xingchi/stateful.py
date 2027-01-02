@@ -20,19 +20,21 @@
 下一轮把 `previous_response_id` 还原成完整历史再发给上游。对客户端来说，
 它以为服务端有状态；对上游来说，它收到的永远是一次无状态的全量请求。
 
-**找不到就明说**：进程重启或超出容量后，回一个 400 让客户端重发全量历史，
+**找不到就明说**：进程重启或超出容量后，回一个 422 让客户端重发全量历史，
 而不是拼一个半截对话糊弄过去 —— 半截对话会让模型在错误的上下文里继续干活，
 比报错难查得多。
 
 ## 容量
 
-只在内存里，按 TTL + 条数 + 单条体积三重上限淘汰。历史本来就是**可重建**的
+只在当前进程内按调用方隔离历史。原生隐私模式还绑定会话和遮盖进程。
+以 TTL、条数和单条体积为上限。历史本来就是**可重建**的
 （客户端还留着完整 transcript），丢一个 id 的代价只是让对方重发一次。
 """
 from __future__ import annotations
 
 import logging
 import copy
+import secrets
 import threading
 import time
 
@@ -45,7 +47,7 @@ MAX_ENTRIES = 128
 #: 单条历史（序列化后字符数）上限；超过就不记，宁可让客户端重发。
 MAX_ENTRY_CHARS = 4 * 1024 * 1024
 
-_ENTRIES: dict[tuple[str, str], tuple[float, tuple]] = {}
+_ENTRIES: dict[tuple[str, str], tuple[float, tuple, tuple[bytes, bytes] | None]] = {}
 _LOCK = threading.Lock()
 _HITS = {"hit": 0, "miss": 0, "stored": 0, "dropped": 0}
 
@@ -68,7 +70,7 @@ def _size_of(items: tuple) -> int:
 
 
 def _prune(now: float) -> None:
-    expired = [key for key, (at, _) in _ENTRIES.items() if now - at > TTL_SECONDS]
+    expired = [key for key, (at, _, _) in _ENTRIES.items() if now - at > TTL_SECONDS]
     for key in expired:
         _ENTRIES.pop(key, None)
     if len(_ENTRIES) <= MAX_ENTRIES:
@@ -78,7 +80,12 @@ def _prune(now: float) -> None:
         _ENTRIES.pop(key, None)
 
 
-def remember(response_id: str, input_items, output_items=None, *, owner: str = "") -> bool:
+def new_response_id() -> str:
+    return "resp_" + secrets.token_hex(24)
+
+
+def remember(response_id: str, input_items, output_items=None, *, owner: str = "",
+             binding: tuple[bytes, bytes] | None = None) -> bool:
     """记一次「这个 response id 之后的历史」。返回是否真的记下。
 
     `input_items` 是**这一次发给上游的完整 input**，`output_items` 是上游回的
@@ -97,41 +104,42 @@ def remember(response_id: str, input_items, output_items=None, *, owner: str = "
     if _size_of(snapshot) > MAX_ENTRY_CHARS:
         with _LOCK:
             _HITS["dropped"] += 1
-        logger.warning("星驰状态垫片：历史过大（>%d 字符），不缓存 id=%s",
-                       MAX_ENTRY_CHARS, response_id)
+        logger.warning("星驰续聊历史超过 %d 字符，未缓存", MAX_ENTRY_CHARS)
         return False
     snapshot = copy.deepcopy(snapshot)
-    now = time.time()
+    now = time.monotonic()
     with _LOCK:
-        _ENTRIES[(owner, response_id)] = (now, snapshot)
+        _ENTRIES[(owner, response_id)] = (now, snapshot, binding)
         _HITS["stored"] += 1
         _prune(now)
     return True
 
 
-def recall(response_id: str, *, owner: str = ""):
-    """按 id 取回完整历史；取不到返回 None（**过期也算取不到**）。"""
+def recall(response_id: str, *, owner: str = "", with_binding: bool = False):
+    """Read an unexpired history owned by the authenticated gateway key."""
     if not isinstance(response_id, str) or not response_id.strip():
         return None
-    now = time.time()
     cache_key = (owner, response_id)
+    now = time.monotonic()
     with _LOCK:
         entry = _ENTRIES.get(cache_key)
         if entry is None:
             _HITS["miss"] += 1
             return None
-        at, items = entry
+        at, items, binding = entry
         if now - at > TTL_SECONDS:
             _ENTRIES.pop(cache_key, None)
             _HITS["miss"] += 1
             return None
-        _ENTRIES[cache_key] = (now, items)   # 续命：正在用的会话不该被淘汰
+        _ENTRIES[cache_key] = (now, items, binding)   # 续命：正在用的会话不该被淘汰
         _HITS["hit"] += 1
-        return copy.deepcopy(list(items))
+    result = copy.deepcopy(list(items))
+    return (result, binding) if with_binding else result
 
 
 def stats() -> dict:
     with _LOCK:
+        _prune(time.monotonic())
         return {"entries": len(_ENTRIES), **_HITS}
 
 
