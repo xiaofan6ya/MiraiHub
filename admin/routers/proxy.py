@@ -1412,8 +1412,14 @@ def _client_error_payload(kind: str, body: str, status: int = 0, *,
             if snap:
                 err["model"] = model
                 err["model_diagnostics"] = snap
-                if kind == "no_account" and snap.get("summary"):
+                if snap.get("summary"):
                     err["gateway_hint"] = hint + "；" + snap["summary"]
+                    # 没有上游原文时（no_account 的常见形态），把诊断直接写进
+                    # message —— 客户端看到的「光返回一句泛化报错」就是这里。
+                    # 有上游原文时 message 仍以上游为准（不覆盖），诊断在
+                    # gateway_hint / model_diagnostics 里。
+                    if kind == "no_account" and not up_msg:
+                        err["message"] = err["gateway_hint"]
         except Exception:  # noqa: BLE001 - 诊断失败不能掩盖原始错误
             pass
     if anthropic:

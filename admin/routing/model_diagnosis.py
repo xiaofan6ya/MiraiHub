@@ -199,7 +199,7 @@ def _used_tokens(db, model: str, since: datetime, until: datetime) -> dict[int, 
     return {int(aid): int(tokens or 0) for aid, tokens in rows if aid is not None}
 
 
-def _summary_text(model, by_platform, estimate, source) -> str:
+def _summary_text(model, by_platform, estimate, source, alternatives=None) -> str:
     parts = []
     for plat, p in by_platform.items():
         if p["status"] == "disabled":
@@ -230,7 +230,12 @@ def _summary_text(model, by_platform, estimate, source) -> str:
     # 不把单一 estimate 写死：免费 50M、积分 150M~200M 区间（动态窗口）
     tail = ("（额度为本地预估：免费模型按 50M、积分模型按 150M~200M 区间，"
             "剩余按当前滚动 24h 窗口动态估算；真实额度与恢复时间以上游为准）")
-    return f"模型 {model}：" + "；".join(parts) + tail
+    alt_text = ""
+    if alternatives:
+        names = [str(a.get("model") or "") for a in alternatives[:5] if a.get("model")]
+        if names:
+            alt_text = "；可切换：" + "、".join(names)
+    return f"模型 {model}：" + "；".join(parts) + alt_text + tail
 
 
 def model_status(db, model: str, *, now: datetime | None = None) -> dict:
@@ -372,7 +377,8 @@ def model_status(db, model: str, *, now: datetime | None = None) -> dict:
             },
         }
 
-    summary = _summary_text(model, by_platform, estimate, estimate_source)
+    alternatives = _alternatives(db, platforms, model, now)
+    summary = _summary_text(model, by_platform, estimate, estimate_source, alternatives)
     p_min, p_max = paid_quota_interval()
     return {
         "model": model,
@@ -386,7 +392,7 @@ def model_status(db, model: str, *, now: datetime | None = None) -> dict:
         "quota_paid_max_tokens": p_max,
         "platforms": by_platform,
         "summary": summary,
-        "alternatives": _alternatives(db, platforms, model, now),
+        "alternatives": alternatives,
     }
 
 
@@ -699,7 +705,7 @@ def diagnose_model(model: str, platforms: list[str] | None = None) -> dict | Non
                                         if a.get("platform") in wanted]
                 snap["summary"] = _summary_text(
                     model, snap["platforms"], snap["quota_estimate_tokens"],
-                    snap["quota_estimate_source"])
+                    snap["quota_estimate_source"], snap.get("alternatives"))
             return snap
         finally:
             try:
