@@ -13,8 +13,17 @@
   * 已用 = ``usage_logs`` 里成功请求（error_kind 为空 / 'success'）的
     ``total_tokens`` 之和；上游 6004 实测按 total_tokens 计量（含缓存命中），
     因此额度估算也用 total_tokens；
-  * 日额度默认按 200_000_000 tokens 预估（可用 ADMIN_MODEL_DAILY_QUOTA_ESTIMATE
-    覆盖），这是**本地预估**，真实额度以上游返回的 resetAt 为准，展示时必须标明。
+  * 额度口径（2027-01-02 修订，按实测）：
+      - **免费模型**：单账号单模型上限按 **50_000_000** tokens 预估
+        （`ADMIN_MODEL_FREE_DAILY_QUOTA_ESTIMATE` 可覆盖）；
+      - **积分 / 付费模型**：上限不固定，按 **150_000_000 ~ 200_000_000**
+        tokens 区间预估（`ADMIN_MODEL_PAID_DAILY_QUOTA_MIN_TOKENS` /
+        `ADMIN_MODEL_PAID_DAILY_QUOTA_MAX_TOKENS` 可覆盖）；
+      - 剩余额度与已用余额都按**当前滚动 24 小时窗口**动态计算：窗口是
+        [now-24h, now]（与上游 6004 的实测口径一致），所以同一模型过一小时
+        再看「已用 / 剩余」会自然变化，不是固定值；
+      - 这些都是**本地预估**：真实额度与恢复时间以上游返回的 resetAt 为准，
+        展示时必须标明「预估」。
 """
 from __future__ import annotations
 
@@ -28,7 +37,15 @@ from sqlalchemy.orm import defer
 from admin.models import Account, AccountModelCooldown, ModelConfig, UsageLog
 
 CN_TZ = timezone(timedelta(hours=8))
-DEFAULT_QUOTA_ESTIMATE_TOKENS = 200_000_000
+#: 免费模型单账号单模型日上限预估（2027-01-02 实测：免费模型约 50M 封顶）。
+DEFAULT_FREE_QUOTA_TOKENS = 50_000_000
+#: 积分/付费模型单账号单模型日额度区间预估（实测 150M~200M，不固定）。
+DEFAULT_PAID_QUOTA_MIN_TOKENS = 150_000_000
+DEFAULT_PAID_QUOTA_MAX_TOKENS = 200_000_000
+FREE_QUOTA_ENV = "ADMIN_MODEL_FREE_DAILY_QUOTA_ESTIMATE"
+PAID_QUOTA_MIN_ENV = "ADMIN_MODEL_PAID_DAILY_QUOTA_MIN_TOKENS"
+PAID_QUOTA_MAX_ENV = "ADMIN_MODEL_PAID_DAILY_QUOTA_MAX_TOKENS"
+#: 兼容旧环境变量：显式总覆盖（同时作用于免费与付费的上限）。
 QUOTA_ESTIMATE_ENV = "ADMIN_MODEL_DAILY_QUOTA_ESTIMATE"
 
 _KIND_LABELS = {
@@ -44,17 +61,43 @@ _KIND_LABELS = {
 }
 
 
-def quota_estimate() -> tuple[int, str]:
-    """返回 (预估单账号单模型日额度 tokens, 来源)。来源: env | default。"""
-    raw = os.getenv(QUOTA_ESTIMATE_ENV, "")
-    if raw:
-        try:
-            value = int(float(raw))
-            if value > 0:
-                return value, "env"
-        except (TypeError, ValueError):
-            pass
-    return DEFAULT_QUOTA_ESTIMATE_TOKENS, "default"
+def _env_int(name: str) -> int | None:
+    raw = os.getenv(name, "")
+    if not raw:
+        return None
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def quota_estimate(free: bool = False) -> tuple[int, str]:
+    """返回 (预估单账号单模型日额度 tokens, 来源)。
+
+    * 免费模型：默认 50M（``ADMIN_MODEL_FREE_DAILY_QUOTA_ESTIMATE``）；
+    * 积分/付费模型：默认按上限 200M 预估（区间下限 150M 见
+      ``paid_quota_interval``），可用 ``ADMIN_MODEL_PAID_DAILY_QUOTA_MAX_TOKENS``；
+    * 旧的 ``ADMIN_MODEL_DAILY_QUOTA_ESTIMATE`` 仍生效（显式覆盖优先）。
+    来源取值：env | default。
+    """
+    explicit = _env_int(QUOTA_ESTIMATE_ENV)
+    if explicit is not None:
+        return explicit, "env"
+    if free:
+        value = _env_int(FREE_QUOTA_ENV)
+        return (value, "env") if value is not None else (DEFAULT_FREE_QUOTA_TOKENS, "default")
+    value = _env_int(PAID_QUOTA_MAX_ENV)
+    return (value, "env") if value is not None else (DEFAULT_PAID_QUOTA_MAX_TOKENS, "default")
+
+
+def paid_quota_interval() -> tuple[int, int]:
+    """积分/付费模型的日额度预估区间 (min, max)，默认 (150M, 200M)。"""
+    lo = _env_int(PAID_QUOTA_MIN_ENV) or DEFAULT_PAID_QUOTA_MIN_TOKENS
+    hi = _env_int(PAID_QUOTA_MAX_ENV) or DEFAULT_PAID_QUOTA_MAX_TOKENS
+    if lo > hi:
+        lo, hi = hi, lo
+    return lo, hi
 
 
 def kind_label(kind: str) -> str:
@@ -184,9 +227,9 @@ def _summary_text(model, by_platform, estimate, source) -> str:
         if p["status"] in ("cooling", "ready"):
             head += f"，剩余预估 {_fmt_tokens(p['est_remaining_tokens'])}"
         parts.append(head)
-    tail = (f"（单账号单模型日额度按 {_fmt_tokens(estimate)} 预估"
-            f"{'，可用环境变量 ' + QUOTA_ESTIMATE_ENV + ' 覆盖' if source == 'default' else '，来自环境变量'}"
-            "，实际以上游为准）")
+    # 不把单一 estimate 写死：免费 50M、积分 150M~200M 区间（动态窗口）
+    tail = ("（额度为本地预估：免费模型按 50M、积分模型按 150M~200M 区间，"
+            "剩余按当前滚动 24h 窗口动态估算；真实额度与恢复时间以上游为准）")
     return f"模型 {model}：" + "；".join(parts) + tail
 
 
@@ -269,7 +312,12 @@ def model_status(db, model: str, *, now: datetime | None = None) -> dict:
                 "used_24h_tokens": used_24h.get(row.account_id, 0),
             })
 
-        est_remaining = sum(max(0, estimate - used_24h.get(a["account"].id, 0))
+        # 按该平台模型的计费属性取预估上限：免费 50M，积分/付费 150M~200M（上限）。
+        # 剩余 = Σ max(0, 上限 − 该账号当前滚动 24h 窗口已用)，窗口 [now-24h, now]，
+        # 所以同一账号的「已用 / 剩余」会随当前消耗动态变化，不是固定值。
+        p_estimate, p_source = quota_estimate(free=free)
+        p_min, p_max = paid_quota_interval() if not free else (p_estimate, p_estimate)
+        est_remaining = sum(max(0, p_estimate - used_24h.get(a["account"].id, 0))
                             for a in available)
         earliest = min((r.until for r, _ in cooling_pairs if r.until), default=None)
 
@@ -305,8 +353,11 @@ def model_status(db, model: str, *, now: datetime | None = None) -> dict:
                                    if any(a["account"].id == aid for a in rows)),
             "used_today_tokens": sum(v for aid, v in used_today.items()
                                      if any(a["account"].id == aid for a in rows)),
-            "quota_estimate_tokens": estimate,
-            "quota_estimate_source": estimate_source,
+            "quota_estimate_tokens": p_estimate,
+            "quota_estimate_min_tokens": p_min,
+            "quota_estimate_max_tokens": p_max,
+            "quota_estimate_source": p_source,
+            "quota_window_hours": 24,
             "est_remaining_tokens": est_remaining if enabled and not waf_active else 0,
             "account_states": {
                 "active": len(rows),
@@ -322,12 +373,17 @@ def model_status(db, model: str, *, now: datetime | None = None) -> dict:
         }
 
     summary = _summary_text(model, by_platform, estimate, estimate_source)
+    p_min, p_max = paid_quota_interval()
     return {
         "model": model,
         "checked_at": _iso_utc(now),
         "checked_at_cn": _fmt_cn(now),
         "quota_estimate_tokens": estimate,
         "quota_estimate_source": estimate_source,
+        "quota_window_hours": 24,
+        "quota_free_estimate_tokens": quota_estimate(free=True)[0],
+        "quota_paid_min_tokens": p_min,
+        "quota_paid_max_tokens": p_max,
         "platforms": by_platform,
         "summary": summary,
         "alternatives": _alternatives(db, platforms, model, now),
@@ -467,6 +523,8 @@ def health_overview(db, *, platform: str = "", now: datetime | None = None,
         earliest = None
         total_used_24h = 0
         total_est_remaining = 0
+        total_quota_min = 0
+        total_quota_max = 0
         for plat in platform_ids:
             cfg = next((c for c in model_cfg
                         if (c.platform or "workbuddy") == plat), None)
@@ -494,7 +552,10 @@ def health_overview(db, *, platform: str = "", now: datetime | None = None,
             used_platform = sum(used_24h.get(model, {}).get(a.id, 0) for a in plat_accounts)
             used_today_platform = sum(used_today.get(model, {}).get(a.id, 0)
                                       for a in plat_accounts)
-            est_remaining = sum(max(0, estimate - used_24h.get(model, {}).get(a.id, 0))
+            # 每平台独立取预估上限：免费 50M、积分/付费 150M~200M（动态窗口）。
+            p_estimate, p_source = quota_estimate(free=free)
+            p_min, p_max = paid_quota_interval() if not free else (p_estimate, p_estimate)
+            est_remaining = sum(max(0, p_estimate - used_24h.get(model, {}).get(a.id, 0))
                                 for a in available)
             earliest_plat = min((r.until for r in plat_cool if r.until), default=None)
             cooldowns = []
@@ -540,12 +601,18 @@ def health_overview(db, *, platform: str = "", now: datetime | None = None,
                 "earliest_model_recovery_cn": _fmt_cn(earliest_plat),
                 "used_24h_tokens": used_platform,
                 "used_today_tokens": used_today_platform,
-                "quota_estimate_tokens": estimate,
+                "quota_estimate_tokens": p_estimate,
+                "quota_estimate_min_tokens": p_min,
+                "quota_estimate_max_tokens": p_max,
+                "quota_estimate_source": p_source,
+                "quota_window_hours": 24,
                 "est_remaining_tokens": est_remaining if enabled and not waf_active else 0,
             }
             total_available += platform_map[plat]["available_accounts"]
             total_used_24h += used_platform
             total_est_remaining += platform_map[plat]["est_remaining_tokens"]
+            total_quota_min += p_min
+            total_quota_max += p_max
             if cooldowns or status in ("no_accounts",):
                 cooling_platforms.append(plat)
             if earliest_plat and (earliest is None or earliest_plat < earliest):
@@ -577,8 +644,11 @@ def health_overview(db, *, platform: str = "", now: datetime | None = None,
             "limited_accounts": sum(p["limited_accounts"] for p in platform_map.values()),
             "used_24h_tokens": total_used_24h,
             "used_today_tokens": sum(p["used_today_tokens"] for p in platform_map.values()),
-            "quota_estimate_tokens": estimate,
+            "quota_estimate_tokens": total_quota_max or estimate,
+            "quota_estimate_min_tokens": total_quota_min,
+            "quota_estimate_max_tokens": total_quota_max or estimate,
             "quota_estimate_source": estimate_source,
+            "quota_window_hours": 24,
             "est_remaining_tokens": total_est_remaining,
             "earliest_model_recovery": _iso_utc(earliest),
             "earliest_model_recovery_cn": _fmt_cn(earliest),
@@ -592,11 +662,16 @@ def health_overview(db, *, platform: str = "", now: datetime | None = None,
         "unavailable": sum(1 for i in items if i["status"] in ("no_accounts", "busy")),
         "disabled": sum(1 for i in items if i["status"] == "disabled"),
     }
+    p_min, p_max = paid_quota_interval()
     return {
         "items": items,
         "totals": totals,
-        "quota_estimate_tokens": estimate,
+        "quota_estimate_tokens": p_max,
         "quota_estimate_source": estimate_source,
+        "quota_window_hours": 24,
+        "quota_free_estimate_tokens": quota_estimate(free=True)[0],
+        "quota_paid_min_tokens": p_min,
+        "quota_paid_max_tokens": p_max,
         "checked_at": _iso_utc(now),
         "checked_at_cn": _fmt_cn(now),
         "platform": platform,

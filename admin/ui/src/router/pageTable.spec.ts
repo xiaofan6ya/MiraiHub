@@ -79,21 +79,23 @@ describe('路由表', () => {
     window.scrollTo = () => undefined
   })
 
-  it('有 25 个页面：24 个与旧版 TABS 一致，外加 /proxy（issue #39）', () => {
-    expect(PAGES).toHaveLength(25)
+  it('有 26 个页面：24 个与旧版 TABS 一致，外加 /proxy（issue #39）与 /model-health', () => {
+    expect(PAGES).toHaveLength(26)
     const keys = PAGES.map((page) => page.key)
     expect(keys).toContain('proxy')
-    expect([...keys.filter((key) => key !== 'proxy')].sort()).toEqual([...LEGACY_TABS].sort())
+    expect(keys).toContain('model-health')
+    expect([...keys.filter((key) => key !== 'proxy' && key !== 'model-health')].sort()).toEqual([...LEGACY_TABS].sort())
     expect(new Set(LEGACY_TABS).size).toBe(24)
   })
 
   it('页面中文名与旧版 _SUB_TAB_LABELS 一致', () => {
-    expect(Object.keys(PAGE_TITLES)).toHaveLength(25)
+    expect(Object.keys(PAGE_TITLES)).toHaveLength(26)
     for (const [key, label] of Object.entries(LEGACY_LABELS)) {
       expect(PAGE_TITLES[key as keyof typeof PAGE_TITLES]).toBe(label)
     }
     // 新增页只有这一处偏离旧版基线：/proxy = 出口代理（issue #39）。
     expect(PAGE_TITLES.proxy).toBe('出口代理')
+    expect(PAGE_TITLES['model-health']).toBe('模型健康')
   })
 
   it('9 个分组，顺序与 03-shell §1 的表一致', () => {
@@ -113,7 +115,7 @@ describe('路由表', () => {
       ['platforms', 'gateway'],
       ['accounts', 'credits', 'journal', 'growth'],
       ['usage', 'logs', 'keys', 'ip'],
-      ['models', 'market', 'groups', 'schedules'],
+      ['models', 'model-health', 'market', 'groups', 'schedules'],
       ['client', 'sync', 'alerts'],
       ['agent'],
       ['openentry'],

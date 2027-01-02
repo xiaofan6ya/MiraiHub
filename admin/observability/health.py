@@ -172,6 +172,50 @@ def _model_health_uncached(db, hours=24):
                 if a.id not in _plat_blocked
                 and not POOL.inflight.full(POOL.key_for(a), POOL.limit_for(a))
             ]
+            # 近 24h 已用 / 额度预估 / 冷却明细：模型健康页和「出错时看哪个模型
+            # 还能用」都靠这几个字段。额度按模型计费属性取预估：
+            # 免费模型 50M、积分/付费模型 150M~200M 区间（上限），窗口为当前
+            # 滚动 24h [now-24h, now]，所以剩余随当前消耗动态变化，不是固定值。
+            from admin.routing.model_diagnosis import (
+                quota_estimate as _quota_estimate,
+                paid_quota_interval as _paid_quota_interval,
+                _cooldown_message as _cooldown_message,
+            )
+            _q_estimate, _q_source = _quota_estimate(free=_plat_free)
+            _q_min, _q_max = (_paid_quota_interval() if not _plat_free
+                              else (_q_estimate, _q_estimate))
+            _plat_ids = [a.id for a in _plat_accounts]
+            _per_acct_used: dict = {}
+            if _plat_ids:
+                _rows = (db.query(UsageLog.account_id, func.sum(UsageLog.total_tokens))
+                         .filter(UsageLog.model == model,
+                                 UsageLog.error_kind.in_(("", "success")),
+                                 UsageLog.created_at >= since,
+                                 UsageLog.account_id.in_(_plat_ids))
+                         .group_by(UsageLog.account_id).all())
+                _per_acct_used = {int(_aid): int(_t or 0) for _aid, _t in _rows
+                                  if _aid is not None}
+            _plat_used = sum(_per_acct_used.values())
+            _plat_est_remaining = sum(
+                max(0, _q_estimate - _per_acct_used.get(a.id, 0)) for a in _plat_available)
+            _plat_cooldowns = []
+            for _row in _plat_cooling:
+                _code, _message = _cooldown_message(_row)
+                _plat_cooldowns.append({
+                    "account_id": _row.account_id,
+                    "account_name": next((a.name or a.uid or f"#{a.id}"
+                                          for a in _plat_accounts if a.id == _row.account_id),
+                                         f"#{_row.account_id}"),
+                    "kind": _row.kind or "",
+                    "until": _row.until.isoformat() + "Z" if _row.until else None,
+                    "until_cn": (_row.until.replace(tzinfo=None)
+                                 + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+                                if _row.until else None,
+                    "upstream_code": _code,
+                    "upstream_message": _message,
+                    "reset_source": _row.reset_source or "",
+                    "used_24h_tokens": _per_acct_used.get(_row.account_id, 0),
+                })
             by_platform[_plat or "(default)"] = {
                 "free": _plat_free,
                 "eligible_accounts": len(_plat_eligible),
@@ -180,6 +224,14 @@ def _model_health_uncached(db, hours=24):
                 "limit_reasons": dict(Counter(r.kind for r in _plat_cooling)),
                 "earliest_model_recovery": min(
                     (r.until for r in _plat_cooling), default=None),
+                "used_24h_tokens": _plat_used,
+                "quota_estimate_tokens": _q_estimate,
+                "quota_estimate_min_tokens": _q_min,
+                "quota_estimate_max_tokens": _q_max,
+                "quota_estimate_source": _q_source,
+                "quota_window_hours": 24,
+                "est_remaining_tokens": _plat_est_remaining,
+                "cooldowns": _plat_cooldowns,
             }
         result.append({"model": model, "enabled": config is not None, "free": free,
                        "by_platform": by_platform,

@@ -21,6 +21,7 @@ export const PAGE_LOADERS: Partial<Record<PageKey, PageLoader>> = {
   ip: () => import('@/pages/IpPage.vue').then((mod) => mod.default),
   schedules: () => import('@/pages/SchedulesPage.vue').then((mod) => mod.default),
   models: () => import('@/pages/ModelsPage.vue').then((mod) => mod.default),
+  'model-health': () => import('@/pages/ModelHealthPage.vue').then((mod) => mod.default),
   market: () => import('@/pages/MarketPage.vue').then((mod) => mod.default),
   keys: () => import('@/pages/KeysPage.vue').then((mod) => mod.default),
   logs: () => import('@/pages/LogsPage.vue').then((mod) => mod.default),

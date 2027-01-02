@@ -187,7 +187,7 @@ describe('应用外壳', () => {
     // 已接入真实页面的 key；其余仍应是 _Placeholder（逐页交付，路由表始终完整）。
     const implemented = new Set([
       'maintenance', 'sync', 'alerts', 'groups',
-      'ip', 'schedules', 'models', 'market',
+      'ip', 'schedules', 'models', 'model-health', 'market',
       'keys', 'logs', 'usage', 'stats',
       'sentinel', 'gateway', 'platforms', 'overview',
       'journal', 'credits', 'growth', 'accounts',

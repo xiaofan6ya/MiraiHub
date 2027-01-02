@@ -229,6 +229,18 @@ export interface ModelHealthItem {
   latency_sample_count: number
 }
 
+export interface ModelCooldownEntry {
+  account_id: number
+  account_name: string
+  kind: string
+  until: string | null
+  until_cn?: string | null
+  upstream_code: string | null
+  upstream_message: string
+  reset_source?: string
+  used_24h_tokens?: number
+}
+
 /** 某个平台上的可用情况（`ModelHealthItem.by_platform` 的一项）。 */
 export interface ModelHealthPlatform {
   free: boolean
@@ -237,6 +249,20 @@ export interface ModelHealthPlatform {
   limited_accounts: number
   limit_reasons: Record<string, number>
   earliest_model_recovery: string | null
+  /** 近 24 小时该平台该模型的成功用量（total_tokens）。后端 2027-01 起提供。 */
+  used_24h_tokens?: number
+  /** 单账号单模型日额度预估（免费模型 50M；积分/付费模型按上限 200M 预估）。 */
+  quota_estimate_tokens?: number
+  /** 积分/付费模型的预估区间下限（默认 150M），免费模型等于 quota_estimate_tokens。 */
+  quota_estimate_min_tokens?: number
+  quota_estimate_max_tokens?: number
+  quota_estimate_source?: string
+  /** 滚动窗口小时数（默认 24）：已用/剩余都按 [now-24h, now] 动态计算。 */
+  quota_window_hours?: number
+  /** 可用账号的预估剩余额度合计（额度 − 近 24h 已用，只算可用号）。 */
+  est_remaining_tokens?: number
+  /** 冷却明细：哪个账号、因为什么、什么时候恢复。 */
+  cooldowns?: ModelCooldownEntry[]
 }
 
 export interface ModelHealthPayload {
@@ -244,6 +270,90 @@ export interface ModelHealthPayload {
   range_hours: number
   observed_at: string
   usage_scope: string
+}
+
+/* ------------------------------------------------------------------ *
+ * 模型健康页：/api/stats/model-health/overview 与 /{model}
+ * ------------------------------------------------------------------ */
+
+export interface ModelHealthOverviewPlatform {
+  platform: string
+  enabled: boolean
+  free: boolean
+  status: string
+  total_accounts: number
+  eligible_accounts: number
+  available_accounts: number
+  limited_accounts: number
+  cooldowns: ModelCooldownEntry[]
+  earliest_model_recovery: string | null
+  earliest_model_recovery_cn?: string | null
+  used_24h_tokens: number
+  used_today_tokens: number
+  quota_estimate_tokens: number
+  quota_estimate_min_tokens?: number
+  quota_estimate_max_tokens?: number
+  quota_estimate_source?: string
+  quota_window_hours?: number
+  est_remaining_tokens: number
+}
+
+export interface ModelHealthOverviewItem {
+  model: string
+  enabled: boolean
+  enabled_platforms: number
+  platform_count: number
+  free: boolean
+  status: string
+  available_accounts: number
+  eligible_accounts: number
+  limited_accounts: number
+  used_24h_tokens: number
+  used_today_tokens: number
+  quota_estimate_tokens: number
+  quota_estimate_min_tokens?: number
+  quota_estimate_max_tokens?: number
+  quota_estimate_source: string
+  quota_window_hours?: number
+  est_remaining_tokens: number
+  earliest_model_recovery: string | null
+  earliest_model_recovery_cn?: string | null
+  platforms: Record<string, ModelHealthOverviewPlatform>
+}
+
+export interface ModelHealthOverviewPayload {
+  items: ModelHealthOverviewItem[]
+  totals: {
+    models: number
+    ready: number
+    cooling: number
+    unavailable: number
+    disabled: number
+  }
+  quota_estimate_tokens: number
+  quota_estimate_source: string
+  quota_window_hours?: number
+  quota_free_estimate_tokens?: number
+  quota_paid_min_tokens?: number
+  quota_paid_max_tokens?: number
+  checked_at: string
+  checked_at_cn?: string
+  platform: string
+}
+
+/** 模型健康总览（可选平台过滤）。 */
+export function listModelHealthOverview(
+  platform = '',
+  signal?: AbortSignal,
+  includeDisabled = false,
+): Promise<ModelHealthOverviewPayload> {
+  return http<ModelHealthOverviewPayload>('GET', '/api/stats/model-health/overview', {
+    query: {
+      ...(platform ? { platform } : {}),
+      ...(includeDisabled ? { include_disabled: true } : {}),
+    },
+    ...(signal ? { signal } : {}),
+  })
 }
 
 /* ------------------------------------------------------------------ *

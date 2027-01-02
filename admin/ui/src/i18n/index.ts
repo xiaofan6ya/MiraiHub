@@ -237,6 +237,7 @@ const PAGE_TITLE_KEY: Record<PageKey, MessageKey> = {
   keys: 'nav.page.keys',
   ip: 'nav.page.ip',
   models: 'nav.page.models',
+  'model-health': 'nav.page.model-health',
   market: 'nav.page.market',
   groups: 'nav.page.groups',
   schedules: 'nav.page.schedules',

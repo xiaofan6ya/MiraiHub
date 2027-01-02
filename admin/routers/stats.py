@@ -39,6 +39,29 @@ def model_health_stats(hours: int = Query(default=24, ge=1, le=168),
     return model_health(db, hours)
 
 
+@router.get("/model-health/overview")
+def model_health_overview(platform: str = Query(default=""),
+                          include_disabled: bool = Query(default=False),
+                          _: bool = Depends(require_admin),
+                          db: Session = Depends(get_db)):
+    """模型健康总览：每个模型在各平台的状态 / 可用号 / 近 24h 用量 / 剩余额度预估。
+
+    数据与 /model-health 同源（冷却表 + 账号池 + 用量日志），但按「模型 ×
+    平台」一次铺开，供独立的「模型健康」页面直接消费，不必每个模型再查一遍。
+    """
+    from admin.routing.model_diagnosis import health_overview
+    return health_overview(db, platform=platform, include_disabled=include_disabled)
+
+
+@router.get("/model-health/{model:path}")
+def model_health_one(model: str,
+                     _: bool = Depends(require_admin),
+                     db: Session = Depends(get_db)):
+    """单个模型的健康明细（冷却账号、恢复时间、可用替代模型）。"""
+    from admin.routing.model_diagnosis import model_status
+    return model_status(db, model)
+
+
 @router.get("/model-pool")
 def model_pool_stats(model: str = Query(default=""),
                      _: bool = Depends(require_admin), db: Session = Depends(get_db)):

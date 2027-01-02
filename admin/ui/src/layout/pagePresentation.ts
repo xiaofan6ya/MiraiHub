@@ -4,7 +4,7 @@ import type { PageKey } from '@/router/pages'
 
 /** Presentation only: navigation, permissions and platform scope still come from the page table. */
 const icons: Partial<Record<PageKey, Component>> = {
-  accounts: UsersRound, platforms: Boxes, gateway: Network, models: Layers3, market: Sparkles,
+  accounts: UsersRound, platforms: Boxes, gateway: Network, models: Layers3, 'model-health': Activity, market: Sparkles,
   groups: Boxes, schedules: CalendarClock, logs: SquareTerminal, usage: Activity, keys: KeyRound,
   ip: Globe2, credits: CircleDollarSign, journal: BookOpen, growth: ChartNoAxesCombined,
   sentinel: ShieldCheck, stats: ChartNoAxesCombined, client: Cable, sync: ArrowLeftRight,
