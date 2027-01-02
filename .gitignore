@@ -214,6 +214,11 @@ tests/*
 !tests/test_xingchi_review_followup.py
 !tests/test_xingchi_review_http_identity.py
 !tests/test_xingchi_fit_context.py
+!tests/test_xingchi_compaction_gateway.py
+!tests/test_xingchi_stall_recovery.py
+!tests/test_xingchi_stalled_stream.py
+!tests/test_xingchi_turn_guard.py
+!tests/test_xingchi_long_tool_context.py
 !tests/test_xingchi_history_repair.py
 !tests/test_stats_pool_availability.py
 !tests/test_xingchi_relay_truncation.py

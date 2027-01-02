@@ -224,3 +224,59 @@ def test_trim_respects_utf8_bytes_with_tools_and_note(monkeypatch):
     fitted, stats = fc.fit(body)
     assert stats['action'] == 'trimmed'
     assert fc.body_bytes(fitted) <= 4000
+
+
+def test_trim_keeps_mid_history_controls_and_the_complete_current_task(monkeypatch):
+    monkeypatch.setenv(fc.BUDGET_ENV, "1000")
+    controls = [_msg("system", "initial"), _msg("developer", "revised"),
+                {"type": "additional_tools", "tools": [{"name": "lookup"}]}]
+    current = [_msg("user", "current task"),
+               {"type": "function_call", "call_id": "r1", "name": "lookup", "arguments": "{}"},
+               {"type": "function_call_output", "call_id": "r1", "output": "Y" * 900}]
+    items = [controls[0], _msg("user", "X" * 2500), *controls[1:],
+             _msg("user", "Z" * 2100), _msg("assistant", "done"), *current]
+    fitted, stats = fc.fit({"input": items})
+    assert stats["action"] == "trimmed" and stats["dropped_items"] == 3
+    assert [x for x in fitted["input"] if x in controls] == controls
+    assert fitted["input"][-len(current):] == current
+    assert stats["after_tokens"] == fc.estimate_tokens(fitted)
+
+
+def test_never_lose_task_when_only_the_tool_result_fits(monkeypatch):
+    monkeypatch.setenv(fc.BUDGET_ENV, "1000")
+    body = {"input": [_msg("user", "requested change" * 190),
+                      {"type": "function_call", "call_id": "x", "name": "read", "arguments": "{}"},
+                      {"type": "function_call_output", "call_id": "x", "output": "z" * 1300}]}
+    fitted, stats = fc.fit(body)
+    assert fitted is body and stats["action"] == "over"
+    assert not fc.should_send_anyway(stats)
+
+
+def test_whole_turn_trim_estimates_each_item_once(monkeypatch):
+    body = _big_body(items=42, chunk=2000)
+    monkeypatch.setenv(fc.BUDGET_ENV, "9000")
+    seen = []
+    estimate = fc._item_chars
+
+    def counted(item):
+        seen.append(id(item))
+        return estimate(item)
+
+    monkeypatch.setattr(fc, "_item_chars", counted)
+    _, stats = fc.fit(body)
+    assert stats["action"] == "trimmed"
+    assert all(seen.count(id(item)) == 1 for item in body["input"])
+
+
+def test_visual_cap_never_inflates_small_images_or_discounts_tool_schema():
+    tiny = "data:image/png;base64,iVBORw0KGgoA"
+    part = {"type": "input_image", "image_url": tiny}
+    assert fc._item_chars(part) == len(json.dumps(part))
+    schema = {"type": "object", "image_url": "data:image/png;base64," + "A" * 25_000}
+    assert fc._item_chars(schema) == len(json.dumps(schema))
+    assert fc.body_bytes({"input": [part]}) == len(json.dumps({"input": [part]}).encode())
+
+
+def test_guard_message_reports_configured_estimate_limit(monkeypatch):
+    monkeypatch.setenv("XINGCHI_FIT_FORCE_RATIO", "1.4")
+    assert "350907" in fc.guard_message({"before_tokens": 351000, "budget": 250648})

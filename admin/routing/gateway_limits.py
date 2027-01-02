@@ -447,6 +447,11 @@ class GatewayAdmissionMiddleware:
 
         state = {'timed_out': False, 'started': False, 'complete': False, 'sse': False}
 
+        # A shallow copy of scope can reach the provider. Share the deadline
+        # signal so a cancelled Responses stream is not mistaken for a timeout.
+        if scope.get('path', '').rstrip('/').endswith('/responses'):
+            scope['_mh_sse_timed_out'] = asyncio.Event()
+
         async def tracked_send(message):
             if state['timed_out']:
                 return
@@ -477,6 +482,8 @@ class GatewayAdmissionMiddleware:
             return request.result()
 
         state['timed_out'] = True
+        if state['sse'] and not state['complete'] and '_mh_sse_timed_out' in scope:
+            scope['_mh_sse_timed_out'].set()
         from admin import request_metrics
         request_metrics.mark_request_error('request_timeout')
         request_metrics.mark_gateway_result(504)

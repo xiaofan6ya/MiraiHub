@@ -48,6 +48,8 @@ from admin.platform import shared
 from admin.platform.xingchi import compaction
 from admin.platform.xingchi import observe
 from admin.platform.xingchi import stateful
+from admin.platform.xingchi import stall_recovery, turn_guard
+from admin.platform.xingchi.services import fit_context
 from admin.platform.xingchi.text_cleanup import TextCleanup, clean_response
 from admin.platform.xingchi.response_stream import (
     MAX_EVENT_BYTES as _SSE_MAX_EVENT_BYTES, RESPONSE_TERMINALS as _RESPONSE_TERMINALS,
@@ -71,6 +73,7 @@ _MAX_ERROR_CODE_CHARS = 16_384
 #: 命中「会话轮次上限」后，最多再折叠这么多次（预算每次都折半，两轮足够收敛）。
 MAX_TIGHTEN = 2
 _STATEFUL_OWNER = contextvars.ContextVar("xingchi_stateful_owner", default="")
+_STALL_RETRY = contextvars.ContextVar("xingchi_stall_retry", default=None)
 _PREPARATION_OBSERVER = contextvars.ContextVar("xingchi_preparation_observer", default=None)
 _BALANCE_PHRASES = ("insufficient balance", "balance is insufficient",
                     "not enough balance", "insufficient funds",
@@ -2063,6 +2066,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
     pending_wire = bytearray()
     wire_start = 0
     accepted_wire_end = 0
+    reasoning = stall_recovery.ReasoningRun()
     observation_buffer = bytearray()
     reason = 'eof'
 
@@ -2086,6 +2090,21 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             try:
                 for event, end_offset in decoder.feed_with_offsets(raw, final=final):
                     rejected_event_start = accepted_wire_end
+                    if shim is None and reasoning.feed(event):
+                        # A response adapter can withhold tool actions from the public stream.
+                        state["reasoning_only_stall"] = (
+                            reasoning.reasoning_only and getattr(resp, "reasoning_only", True) is True)
+                        error = _upstream_error(code=stall_recovery.STALLED,
+                            message="星驰连续返回大量推理记录，未产生正文或工具结果。本次已停止，未自动重发。")
+                        failure = {"type": "response.failed", "response": {"status": "failed", "error": error}}
+                        accept(failure)
+                        # A client may retry immediately upon seeing the failure.
+                        # Publish the marker before forwarding that frame.
+                        if on_stall := state.pop("on_stall", None):
+                            on_stall()
+                        chunks.append(_sse(failure))
+                        terminal_offset = max(0, rejected_event_start - offset_base)
+                        break
                     held = len(text_cleanup.pending_events)
                     cleaned_events = text_cleanup.feed(event)
                     for cleaned in cleaned_events:
@@ -2352,10 +2371,10 @@ def _compaction_policy() -> tuple[str, int]:
 
 
 def _count_model_turns(upstream_body: dict) -> int:
-    """Conservative budget: native user + agent_message + native tool calls."""
+    """Use the same configured budget for headers, folding and the final guard."""
     items = upstream_body.get("input")
     if isinstance(items, str):
-        return 1  # Canonical string input is one native user message.
+        return int(compaction._strict_budget_enabled())
     if isinstance(items, list):
         return compaction.count_model_turns(items, mode="turns")
     msgs = upstream_body.get("messages")
@@ -2391,7 +2410,8 @@ def _fold_noop_stats(upstream_body: dict) -> dict:
 
 def _fold_body(upstream_body: dict, max_turns: int, *,
                aggressive: bool = False, compact_mode: str | None = None,
-               hard_limit: int | None = None, force_tail: int | None = None) -> tuple[dict, dict]:
+               hard_limit: int | None = None, force_tail: int | None = None,
+               receipts: bool = False) -> tuple[dict, dict]:
     """把超限的历史折叠成「pinned + 历史转录 + 尾部 K 回合」。
 
     不透明载荷、引用或预算不允许安全转换时返回 blocked_reason。
@@ -2404,7 +2424,7 @@ def _fold_body(upstream_body: dict, max_turns: int, *,
     item_count = len(items) if isinstance(items, (list, str)) else 0
     if not isinstance(items, list) or not items:
         return upstream_body, _fold_noop_stats(upstream_body)
-    normalized, normalization = compaction.normalize_native_history(items)
+    normalized, normalization = compaction.normalize_native_history(items, receipts=receipts)
     if normalization.get("blocked_reason"):
         return upstream_body, {**_fold_noop_stats(upstream_body), **normalization,
                                "items_before": item_count, "items_after": item_count}
@@ -2412,7 +2432,7 @@ def _fold_body(upstream_body: dict, max_turns: int, *,
         clean = dict(upstream_body)
         clean["input"] = normalized
         out, stats = _fold_body(clean, max_turns, aggressive=aggressive,
-            compact_mode=compact_mode, hard_limit=hard_limit, force_tail=force_tail)
+            compact_mode=compact_mode, hard_limit=hard_limit, force_tail=force_tail, receipts=receipts)
         stats = {**stats, **normalization,
             "before": _count_model_turns(upstream_body), "after": _count_model_turns(out),
             "folded": stats.get("folded", 0) + normalization["normalized"],
@@ -2469,7 +2489,7 @@ def _fold_body(upstream_body: dict, max_turns: int, *,
         line_chars=compaction.env_line_chars(),
         aggressive=aggressive, flatten_all=flatten_all, count_mode="turns",
         step_turns=step_turns,
-        hard_limit=limit,
+        hard_limit=limit, receipts=receipts,
     )
     runs_before = compaction.count_model_runs(items)
     runs_after = compaction.count_model_runs(new_items)
@@ -2481,6 +2501,7 @@ def _fold_body(upstream_body: dict, max_turns: int, *,
                  tool_calls_before=compaction.count_tool_calls(items),
                  tool_calls_after=compaction.count_tool_calls(new_items))
     if (stats.get("blocked_reason") and budget_before > compaction.GATEWAY_CALL_LIMIT
+            and compaction.fold_tools_enabled()
             and (compact_mode or compaction.env_mode()) == "fold"
             and not any(upstream_body.get(key) for key in (
                 "previous_response_id", "conversation", "conversation_id"))
@@ -2529,18 +2550,8 @@ def _fold_body(upstream_body: dict, max_turns: int, *,
             stats = {**stats, "forwarded_unfolded": True}
             stats.pop("blocked_reason", None)
             return upstream_body, stats
-        # 折叠彻底失败，原样发出 = 上游会按它自己的轮数/长度上限把请求打回。
-        #
-        # 这一条以前**一句日志都没有**（2026-12-11 现场）：用户只看到上游那句
-        # 「达到上限，请 /compact」，完全不知道是本地折叠没救回来、更不知道是
-        # 哪个原因。把判据一次打全，下次照着调参数即可。
-        logger.warning(
-            "星驰折叠失败，原样发出（原因 %s）：轮数 %s → %s（硬上限 %s），"
-            "受保护用户轮 %s、原生工具尾 %s。可调小 XINGCHI_COMPACT_TAIL_USERS / "
-            "XINGCHI_COMPACT_TAIL_CALLS，或把 XINGCHI_COMPACT_STEP_TURNS 设 0 "
-            "（关闭固定步长折叠），让折叠更容易成功",
-            stats.get("blocked_reason"), budget_before, budget_after, limit,
-            stats.get("protected_users"), stats.get("tail_calls"))
+        logger.warning("星驰折叠未达硬限，等待发送前校验 reason=%s before=%d after=%d limit=%d",
+                       stats.get("blocked_reason"), budget_before, budget_after, limit)
         return upstream_body, stats
     if stats.get("quota_unavailable") and budget_before <= limit:
         # A stepped fold is all-or-nothing. Inside the upstream hard limit,
@@ -2562,24 +2573,7 @@ def _fold_body(upstream_body: dict, max_turns: int, *,
             "tool_calls_before": compaction.count_tool_calls(items),
             "tool_calls_after": compaction.count_tool_calls(items),
             "blocked_reason": "protected_turns_exceed_limit"}
-    if budget_after > min(max_turns, limit):
-        if budget_after <= limit:
-            # 原始请求 >100 时，软目标 90 达不到但已压到硬限内：允许发送。
-            out = dict(upstream_body)
-            out["input"] = new_items
-            return out, stats
-        if budget_before <= limit:
-            return upstream_body, {**stats, "after": budget_before, "folded": 0,
-                                   "items_after": item_count,
-                                   "model_runs_after": runs_before,
-                                   "tool_calls_after": compaction.count_tool_calls(items),
-                                   "forwarded_unfolded": True}
-        return upstream_body, {"before": budget_before, "after": budget_before, "folded": 0,
-            "model_runs_before": runs_before, "model_runs_after": runs_before,
-            "items_before": item_count, "items_after": item_count,
-            "tool_calls_before": compaction.count_tool_calls(items),
-            "tool_calls_after": compaction.count_tool_calls(items),
-            "blocked_reason": "protected_turns_exceed_target"}
+    # Missing a soft target never requires rebuilding a valid, unchanged request.
     if not stats.get("folded"):
         return upstream_body, stats
     if compaction.validate(new_items):
@@ -2618,20 +2612,28 @@ def _send_guard(upstream_body: dict, stats: dict, *, hard_limit: int | None = No
             or any(not isinstance(item, dict) for item in items)
             or compaction.validate(items)):
         return {**stats, "blocked_reason": "native_validation_failed"}
+    if _invalid_native_references(items):
+        return {**stats, "blocked_reason": "unresolved_item_reference"}
+    return stats
+
+
+def _invalid_native_references(items) -> bool:
+    if not isinstance(items, list):
+        return False
     # Native item references must resolve to one real native object. Neither
     # a call_id, an archived JSON string, nor str(non-string-id) is a referent.
     native_ids, references = {}, []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         typ = str(item.get("type") or "").strip().lower()
         value = item.get("id")
         if typ == "item_reference":
             references.append(value)
         elif isinstance(value, str) and value.strip():
             native_ids[value] = native_ids.get(value, 0) + 1
-    if any(not isinstance(value, str) or not value.strip()
-           or native_ids.get(value, 0) != 1 for value in references):
-        return {**stats, "blocked_reason": "unresolved_item_reference"}
-    return stats
+    return any(not isinstance(value, str) or not value.strip()
+               or native_ids.get(value, 0) != 1 for value in references)
 
 
 _LEARNED_TURN_LIMITS: dict[str, tuple[int, float]] = {}
@@ -2692,7 +2694,10 @@ def _archive_fallback(sent: dict, stats: dict, hard_limit: int | None) -> tuple[
     recheck = _send_guard(rebuilt, {}, hard_limit=limit)
     if recheck.get("blocked_reason") or compaction.validate(new_items):
         return sent, stats
-    merged = {**stats, **recheck, "archive_fallback": True, "archived_segments": archived}
+    merged = {**stats, **recheck, "archive_fallback": True, "archived_segments": archived,
+              "items_after": len(new_items), "tool_calls_after": compaction.count_tool_calls(new_items),
+              "model_runs_after": compaction.count_model_runs(new_items),
+              "after": compaction.count_model_turns(new_items)}
     merged.pop("blocked_reason", None)
     merged.pop("quota_unavailable", None)
     merged.pop("quota_unavailable_reason", None)
@@ -2708,8 +2713,17 @@ def _apply_run_pressure(body: dict, candidate: dict, stats: dict, *,
     if (not force and _model_runs_of(candidate) <= 99
             and not _send_guard(candidate, stats).get("blocked_reason")):
         return candidate, stats
+    # In calls-only mode in-limit histories use the optional headroom planner,
+    # which checks both the native tail and the final byte/token budgets.
+    if not compaction._strict_budget_enabled() or not compaction.fold_tools_enabled():
+        return candidate, stats
+    # v2's emergency run-pressure search shortens even a configured tail.
+    # Only an explicit opt-out changes this path. Ordinary folding stays strict.
+    configured = (0 if compaction.shrink_tail_enabled(legacy_run_pressure=True)
+                  else compaction.env_tail_calls())
     for target, tail in ((90, 48), (90, 32), (70, 32), (70, 16),
                          (50, 16), (50, 0), (30, 0)):
+        tail = max(tail, configured)
         # The codec's early exit is budget based. A run-pressure search must
         # ask for an actual reduction even when already below its soft target.
         target = min(target, max(1, _count_model_turns(body) - 1))
@@ -2728,21 +2742,94 @@ def _apply_run_pressure(body: dict, candidate: dict, stats: dict, *,
     return candidate, stats
 
 
+def _tool_headroom() -> int:
+    raw = os.environ.get("XINGCHI_FOLD_HEADROOM", "0").strip()
+    if (not raw.isascii() or not raw.isdigit() or len(raw) > 2
+            or not 0 < int(raw) <= 10
+            or not compaction.fold_tools_enabled() or compaction._strict_budget_enabled()):
+        return 0
+    return int(raw)
+
+
+def _with_tool_headroom(original: dict, sent: dict, stats: dict, target: int, *, stalled_calls=0):
+    """Replan from unarchived input. A failed optional plan leaves the normal send intact."""
+    room = _tool_headroom()
+    items = sent.get("input")
+    if (not room or target <= 0 or stats.get("blocked_reason")
+            or not isinstance(items, list) or compaction.is_compaction_request(items)):
+        return sent, stats
+    ceiling = compaction.GATEWAY_CALL_LIMIT - room
+    calls = compaction.count_tool_calls(items)
+    floor = max(65, compaction.env_tail_calls())
+    if calls <= floor or calls > compaction.GATEWAY_CALL_LIMIT:
+        return sent, stats
+    # A few interleaved assistant/user exchanges can reach the observed
+    # stall region even when the explicit call count is just below it.
+    if stalled_calls:
+        ceiling = max(floor, min(ceiling, stalled_calls - compaction.env_block_calls()))
+    elif calls <= ceiling:
+        excess = compaction.count_model_runs(items) - ceiling
+        if excess <= 0:
+            return sent, stats
+        ceiling = max(floor, calls - excess)
+    if calls <= ceiling or _send_guard(sent, stats).get("blocked_reason"):
+        return sent, stats
+    candidate, fresh = _fold_body(original, min(target, ceiling), hard_limit=ceiling,
+                                  force_tail=floor, compact_mode="fold", receipts=True)
+    if (not fresh.get("folded") or _send_guard(candidate, fresh, hard_limit=ceiling).get("blocked_reason")
+            or not floor <= compaction.count_tool_calls(candidate["input"]) < calls):
+        return sent, stats
+    if fit_context.enabled():
+        candidate, shortened = fit_context.fit_tool_archive(original, candidate, stalled=bool(stalled_calls))
+        if shortened:
+            fresh = {**fresh, "shortened_outputs": shortened}
+        limit = fit_context.max_bytes()
+        if (fit_context.estimate_tokens(candidate) > fit_context.budget_tokens(candidate.get("model") or "")
+                or limit and fit_context.body_bytes(candidate) > limit):
+            return sent, stats
+    if _send_guard(candidate, {}, hard_limit=ceiling).get("blocked_reason"):
+        return sent, stats
+    return candidate, {**fresh, "run_pressure": True}
+
+
+def _checkpoint(body: dict, *, recovery: bool = False) -> tuple[dict, dict]:
+    if turn_guard.oversized_batch(body.get("input")):
+        return body, {**_fold_noop_stats(body), "blocked_reason": "protected_calls_exceed_limit"}
+    candidate, stats = turn_guard.checkpoint(body, recovery=recovery, headroom=_tool_headroom())
+    if stats and not _send_guard(candidate, stats).get("blocked_reason"):
+        return candidate, stats
+    return body, {}
+
+
 def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
-                  compact_mode: str = "fold", aggressive: bool = False) -> tuple[dict, dict]:
+                  compact_mode: str = "fold", aggressive: bool = False,
+                  force_tail: int | None = None, checkpoint: bool = True) -> tuple[dict, dict]:
     """Prepare the actual native history, then guard it in every mode."""
     prepared = body
     if isinstance(body.get("input"), str):
         prepared = dict(body)
         prepared["input"] = [{"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": body["input"]}]}]
+    primary = (compact_mode == "fold" and limit > 0 and hard_limit is None
+               and not aggressive and force_tail is None)
+    if primary and checkpoint and turn_guard.enabled():
+        candidate, record = _checkpoint(prepared)
+        if record:
+            return candidate, record
     target = limit if compact_mode in {"fold", "flatten_all"} else 0
+    receipts = bool(target > 0 and compact_mode == "fold" and _tool_headroom())
     sent, stats = _fold_body(prepared, target, hard_limit=hard_limit,
-                             compact_mode=compact_mode, aggressive=aggressive)
-    if compact_mode == "fold" and hard_limit is None:
+                             compact_mode=compact_mode, aggressive=aggressive,
+                             force_tail=force_tail, receipts=receipts)
+    if primary:
         sent, stats = _apply_run_pressure(prepared, sent, stats)
+        if _tool_headroom() and stats.get("folded") and not stats.get("blocked_reason"):
+            sent, shortened = fit_context.fit_tool_archive(prepared, sent)
+            if shortened:
+                stats = {**stats, "shortened_outputs": shortened}
+        sent, stats = _with_tool_headroom(prepared, sent, stats, limit)
     stats = _send_guard(sent, stats, hard_limit=hard_limit)
-    if stats.get("blocked_reason") and compact_mode in {"fold", "flatten_all"}:
+    if stats.get("blocked_reason") and target > 0:
         sent, stats = _archive_fallback(sent, stats, hard_limit)
     return sent, stats
 
@@ -2755,103 +2842,143 @@ def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
     return {COMPACTION_HEADER: "%d/%d" % (_count_model_turns(sent), _count_model_turns(original))}
 
 
+def _fit_for_send(body: dict, *, recovery: bool) -> tuple[dict, dict]:
+    """Check the complete representation, including tools and generated data."""
+    fitted, stats = _fit_context(body)
+    if recovery and (stats.get("dropped_items") or stats.get("action") == "over"):
+        raise stall_recovery.Blocked
+    if stats.get("action") == "over" and not fit_context.should_send_anyway(stats):
+        raise ContextBudgetExceeded(fit_context.guard_message(stats))
+    return fitted, stats
+
+
+def _archive_to_limit(packed: dict, limit: int) -> tuple[dict, dict]:
+    return _archive_fallback(packed, {**_fold_noop_stats(packed),
+                                      "blocked_reason": "request_turn_limit_exceeded"}, limit)
+
+
+def _open_retry(path, packed, key, *, deadline, **kwargs):
+    """A saturated worker pool can consume the remaining recovery budget."""
+    if time.perf_counter() >= deadline:
+        raise stall_recovery.Blocked
+    return client.open_stream(path, packed, key, **kwargs)
+
+
 async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                                     compact_mode: str = "fold", proxy: str = ""):
     """Keep bounded same-account retries, with safety and progress before each send."""
-    packed, stats = _compact_fold(body, turn_limit, compact_mode=compact_mode)
+    stall_retry = _STALL_RETRY.get()
+    observation = _PREPARATION_OBSERVER.get()
+    saved_body = body
+    enabled = compact_mode in {"fold", "flatten_all"} and turn_limit > 0
+    control = compaction.is_compaction_request(body.get("input"))
+    if stall_retry:
+        stalled_calls, deadline = stall_retry
+        if (not enabled or compact_mode != "fold" or not _tool_headroom()
+                or time.perf_counter() >= deadline or not stall_recovery.local_tool_turn(body)):
+            raise stall_recovery.Blocked
+    # Validate references before either kind of reduction. A cut must not hide
+    # a missing or ambiguous target by removing the reference itself.
+    if isinstance(body.get("input"), list) and any(not isinstance(item, dict) for item in body["input"]):
+        raise CompactionBlocked("native_validation_failed")
+    if _invalid_native_references(body.get("input")):
+        raise CompactionBlocked("unresolved_item_reference")
+    checkpoint = {}
+    if enabled and compact_mode == "fold" and turn_guard.enabled():
+        body, checkpoint = await _thread_result(_checkpoint, body, recovery=bool(stall_retry))
+    body, fit_stats = await _thread_result(_fit_for_send, body, recovery=bool(stall_retry))
+    observe.safe(observation, "preparation", {"dropped_items": fit_stats.get("dropped_items", 0)})
+    if checkpoint:
+        packed, stats = body, checkpoint
+    else:
+        packed, stats = await _thread_result(_compact_fold, body, turn_limit,
+                                             compact_mode=compact_mode, checkpoint=False)
+    if stall_retry:
+        if stats.get("blocked_reason") or not stall_recovery.local_tool_turn(packed):
+            raise stall_recovery.Blocked
+        if not checkpoint:
+            packed, stats = await _thread_result(_with_tool_headroom, body, packed, stats, turn_limit,
+                                                 stalled_calls=stalled_calls)
+        if not stats.get("folded") or stats.get("archive_fallback"):
+            raise stall_recovery.Blocked
     if stats.get("blocked_reason"):
-        observe.safe(_PREPARATION_OBSERVER.get(), "preparation", stats)
+        observe.safe(observation, "preparation", stats)
         raise CompactionBlocked(stats["blocked_reason"])
+
     send_limit = compaction.GATEWAY_CALL_LIMIT
-    # 已学到的真实上限：提前归档，避免每轮先吃一次 400。
-    _learned = _learned_turn_limit(key, str(body.get("model") or ""))
-    if _learned:
-        _keep = max(1, _learned - 5)
-        _items = packed.get("input") if isinstance(packed.get("input"), list) else []
-        if compaction.conservative_turn_load(_items) > _keep:
-            _new_items, _archived = compaction.archive_oldest_segments(
-                _items, _keep, metric=compaction.conservative_turn_load)
-            if _archived > 0:
-                _cand = dict(packed)
-                _cand["input"] = _new_items
-                _recheck = _send_guard(_cand, {}, hard_limit=_keep)
-                if not _recheck.get("blocked_reason") and not compaction.validate(_new_items):
-                    logger.info("星驰按已学上限提前归档 | limit=%d 轮数=%d", _learned, _archived)
-                    packed = _cand
-                    stats = {**stats, **_recheck, "preemptive_archive": _archived}
-                    send_limit = _keep
+    model = str(body.get("model") or "")
+    can_tighten = enabled and not control and not stall_retry
+    if can_tighten and (learned := _learned_turn_limit(key, model)):
+        keep = max(1, min(send_limit, learned - 5))
+        if compaction.conservative_turn_load(packed["input"]) > keep:
+            candidate, archived = await _thread_result(_archive_to_limit, packed, keep)
+            if not archived.get("blocked_reason"):
+                packed, send_limit = candidate, keep
+                stats = {**stats, **archived, "preemptive_archive": archived["archived_segments"]}
+
     for attempt in range(MAX_TIGHTEN + 1):
+        # The transcript quotes JSON. Both its token count and UTF-8 size can
+        # exceed the original even if the native call count went down.
+        if packed.get("input") is not body.get("input"):
+            packed, post = await _thread_result(_fit_for_send, packed, recovery=bool(stall_retry))
+            if post.get("dropped_items"):
+                stats = {**stats, "dropped_items": fit_stats.get("dropped_items", 0) + post["dropped_items"]}
+        if stall_retry and (compaction.count_tool_calls(packed["input"]) >= stalled_calls
+                            or not stall_recovery.local_tool_turn(packed)
+                            or not stall_recovery.preserves_instructions(saved_body, packed)
+                            or time.perf_counter() >= deadline):
+            raise stall_recovery.Blocked
         stats = _send_guard(packed, stats, hard_limit=send_limit)
-        observe.safe(_PREPARATION_OBSERVER.get(), "preparation", stats)
+        observe.safe(observation, "preparation", stats)
         if stats.get("blocked_reason"):
             raise CompactionBlocked(stats["blocked_reason"])
         # Archival envelopes can expand the wire representation after fit().
-        from admin.platform.xingchi.services import fit_context
-        if (fit_context.enabled() and fit_context.max_bytes()
-                and fit_context.body_bytes(packed) > fit_context.max_bytes()):
+        if (fit_context.enabled() and (limit := fit_context.max_bytes())
+                and await _thread_result(fit_context.body_bytes, packed) > limit):
             raise ContextBudgetExceeded(fit_context.guard_message({"byte_limit_exceeded": True}))
         try:
             open_kwargs = {"on_abandoned": _close_source}
             if proxy:
-                # 只有真的配了出口才带这个关键字：没配时保持原来的调用形状，
-                # 老测试和「直连」语义都不受影响。
                 open_kwargs["proxy"] = proxy
-            resp = await _thread_result(client.open_stream, "/v1/responses", packed, key,
+            opener = client.open_stream
+            if stall_retry:
+                opener = _open_retry
+                open_kwargs["deadline"] = deadline
+            resp = await _thread_result(opener, "/v1/responses", packed, key,
                                         **open_kwargs)
             return resp, packed
         except client.UpstreamError as exc:
             code = _http_upstream_error(exc.body).get("code")
-            if exc.status == 400 and code == "session_turn_limit_exceeded":
+            if not can_tighten or exc.status != 400 or attempt >= MAX_TIGHTEN:
+                raise
+            before = compaction.conservative_turn_load(packed["input"])
+            if before <= 1:
+                raise
+            if code == "session_turn_limit_exceeded":
                 if attempt or compact_mode != "fold":
                     raise
-                tighter, fresh = _apply_run_pressure(packed, packed, {}, force=True)
-                if tighter == packed or fresh.get("blocked_reason"):
-                    _keep = max(1, compaction.GATEWAY_CALL_LIMIT - 5)
-                    _items = packed.get("input") if isinstance(packed.get("input"), list) else []
-                    _new_items, _archived = compaction.archive_oldest_segments(
-                        _items, _keep, metric=compaction.conservative_turn_load)
-                    if _archived > 0:
-                        _cand = dict(packed)
-                        _cand["input"] = _new_items
-                        _recheck = _send_guard(_cand, {}, hard_limit=_keep)
-                        if not _recheck.get("blocked_reason") and not compaction.validate(_new_items):
-                            tighter, fresh = _cand, {**_recheck, "archive_fallback": True,
-                                                     "archived_segments": _archived}
-                if tighter == packed or fresh.get("blocked_reason"):
-                    observe.safe(_PREPARATION_OBSERVER.get(), "preparation", {
-                        **_fold_noop_stats(packed), **fresh,
-                        "blocked_reason": fresh.get("blocked_reason")
-                        or "session_turn_limit_no_progress"})
+                tighter, fresh = await _thread_result(_apply_run_pressure, packed, packed, {}, force=True)
+                budget = min(send_limit, before - 1)
+                if (tighter == packed or fresh.get("blocked_reason")
+                        or compaction.conservative_turn_load(tighter["input"]) >= before):
+                    budget = min(budget, compaction.GATEWAY_CALL_LIMIT - 5)
+                    tighter, fresh = await _thread_result(_archive_to_limit, packed, budget)
+            else:
+                reported = compaction.parse_upstream_reported_turns(exc.body)
+                if not reported or reported <= 0:
                     raise
-                packed, stats = tighter, fresh
-                continue
-            reported = compaction.parse_upstream_reported_turns(exc.body) or 0
-            if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
-                    or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
+                _remember_turn_limit(key, model, reported)
+                budget = max(1, min(turn_limit, send_limit, reported - 5, before - 1))
+                tighter, fresh = await _thread_result(
+                    _compact_fold, body, budget, hard_limit=budget,
+                    compact_mode=compact_mode, aggressive=True)
+                if (fresh.get("blocked_reason")
+                        or compaction.conservative_turn_load(tighter["input"]) >= before):
+                    tighter, fresh = await _thread_result(_archive_to_limit, packed, budget)
+            if (fresh.get("blocked_reason")
+                    or compaction.conservative_turn_load(tighter["input"]) >= before):
                 raise
-            _remember_turn_limit(key, str(body.get("model") or ""), reported)
-            # 上游报的 N 是上限：保留 5 轮余量，不再腰斩；同时保证本轮一定比上次小。
-            _before_load = compaction.conservative_turn_load(packed.get("input") or [])
-            budget = max(1, min(reported - 5, _before_load - 1))
-            tighter, tighter_stats = _compact_fold(body, budget, hard_limit=budget,
-                compact_mode=compact_mode, aggressive=True)
-            _after_load = compaction.conservative_turn_load(tighter.get("input") or [])
-            if tighter_stats.get("blocked_reason") or _after_load >= _before_load:
-                _items = packed.get("input") if isinstance(packed.get("input"), list) else []
-                _new_items, _archived = compaction.archive_oldest_segments(
-                    _items, budget, metric=compaction.conservative_turn_load)
-                if _archived > 0:
-                    _cand = dict(packed)
-                    _cand["input"] = _new_items
-                    _recheck = _send_guard(_cand, {}, hard_limit=budget)
-                    if not _recheck.get("blocked_reason") and not compaction.validate(_new_items):
-                        tighter = _cand
-                        tighter_stats = {**_recheck, "archive_fallback": True,
-                                         "archived_segments": _archived}
-                        _after_load = compaction.conservative_turn_load(_new_items)
-            if tighter_stats.get("blocked_reason") or _after_load >= _before_load:
-                raise
-            packed, stats, send_limit = tighter, tighter_stats, budget
+            packed, stats, send_limit = tighter, fresh, budget
     raise RuntimeError("unreachable")
 
 
@@ -3017,19 +3144,6 @@ async def _open_upstream(key: str, body: dict, *, proxy: str = ""):
         "sanitized_encrypted": _repair_stats.get("sanitized", 0),
         "converted_encrypted": _repair_stats.get("items", 0) + _repair_stats.get("parts", 0),
         "dropped_encrypted": _repair_stats.get("dropped", 0)})
-    # 体积预算（token）与轮次预算（条数）是两件事：compaction 只管后者。
-    # 这条闸在 compaction 之前，因为超了就根本不该发出去。
-    body, fit_stats = _fit_context(body)
-    if fit_stats.get("action") == "over":
-        from admin.platform.xingchi.services import fit_context as _fit
-        if _fit.should_send_anyway(fit_stats):
-            # 估算偏差范围内：放行，让上游用自己的 token 计数器判定。
-            # 我们的估算是保守值（3 字符/token），拿它当硬闸会误杀本来能过的请求。
-            logger.warning("星驰请求超出估算预算但仍照发：%s token / 预算 %s（差距在 %.1f 倍内）",
-                           fit_stats.get("before_tokens"), fit_stats.get("budget"),
-                           _fit.force_send_ratio())
-        else:
-            raise ContextBudgetExceeded(_fit.guard_message(fit_stats))
     mode, target = _compaction_policy()
     return await _open_upstream_compaction(key, body, target, compact_mode=mode,
                                            proxy=proxy)
@@ -3042,9 +3156,8 @@ def _fit_context(body: dict) -> tuple[dict, dict]:
         if not fit_context.enabled():
             return body, {"action": "kept", "disabled": True}
         fitted, stats = fit_context.fit(body)
-    except Exception:  # noqa: BLE001 - 裁剪失败退回原样，别把请求搞坏
-        logger.warning("星驰上下文裁剪异常，按原样发送", exc_info=True)
-        return body, {"action": "kept", "error": True}
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise CompactionBlocked("context_estimation_failed") from exc
     action = stats.get("action")
     if action == "trimmed":
         logger.warning("星驰请求超上下文预算：裁剪历史 %d 条（%s → %s token，预算 %s）",
@@ -3071,6 +3184,9 @@ def _repair_encrypted_history(body: dict) -> tuple[dict, dict]:
 # this explicit contract covers every compaction reference in this module.
 _COMPACTION_API_CONTRACT = {
     "GATEWAY_CALL_LIMIT": False,
+    "_strict_budget_enabled": True,
+    "fold_tools_enabled": True,
+    "shrink_tail_enabled": True,
     "count_model_turns": True,
     "count_model_runs": True,
     "count_tool_calls": True,
@@ -3100,7 +3216,8 @@ def validate_compaction_api() -> tuple[str, ...]:
                      or must_call and not callable(getattr(compaction, name)))
     if invalid:
         raise RuntimeError("xingchi compaction API missing/noncallable: " + ", ".join(invalid))
-    probes = [({"role": "user"}, 1), ({"type": "agent_message"}, 1),
+    weighted = int(compaction._strict_budget_enabled())
+    probes = [({"role": "user"}, weighted), ({"type": "agent_message"}, weighted),
               ({"type": "function_call"}, 1), ({"type": "custom_tool_call"}, 1),
               ({"role": "developer"}, 0), ({"role": "assistant"}, 0),
               ({"type": "reasoning"}, 0), ({"type": "function_call_output"}, 0)]
@@ -3848,6 +3965,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
     tried, last_error = set(), None
     first_byte_failures = 0
     recovery_state = {"attempts": 0, "waited": 0.0}
+    retry_id = stall_retry = None
     transport_retried = False
     started = time.perf_counter()
     guard = _upstream_guard()
@@ -3905,12 +4023,25 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             return JSONResponse(status_code=status, content={"error": error})
         return _err(status, code, message, typ=typ, param=param)
 
+    retry_token = None
     try:
         # `attempt` 在循环体里是 **1-based**：`attempt_cap` 直接读作「最多试到第几个号」。
         # 默认上限 MAX_ATTEMPTS；只有 `upstream_loop` 会把上限往上抬（见 LOOP_RETRIES），
         # 因为回环坏的是站点通道、不是账号，多换几个号是纯收益。
+        if mode == "responses" and body.get("stream") is True:
+            owner = getattr(getattr(api_key, "_key", api_key), "id", None)
+            if owner:
+                retry_id = await _thread_result(stall_recovery.identity, body,
+                                                getattr(request, "headers", {}), owner)
+            if retry_id:
+                budget = _retry_seconds(os.environ.get("XINGCHI_RETRY_BUDGET_SECONDS"), 8.0)
+                stall_retry = stall_recovery.turns.claim(
+                    retry_id, enabled=bool(_tool_headroom()), deadline=started + budget, started=started)
+        if stall_retry and not stall_recovery.local_tool_turn(body):
+            raise stall_recovery.Blocked
+        retry_token = _STALL_RETRY.set(stall_retry)
         attempt = 0
-        attempt_cap = MAX_ATTEMPTS
+        attempt_cap = 1 if stall_retry else MAX_ATTEMPTS
         while attempt < attempt_cap:
             attempt += 1
             resp, source_closed = None, False
@@ -3967,7 +4098,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 rec_kind, rec_code = "", ""
                 if prefetch and _recovery_request_allowed(body):
                     rec_kind, rec_code = _first_event_recovery_kind(prefetch)
-                if rec_kind == "loop":
+                if not stall_retry and rec_kind == "loop":
                     first_fault = rec_code
                     first_byte_failures += 1
                     last_error = first_fault
@@ -3991,7 +4122,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                                   "这是上游通道问题，账号没有被封，稍后重发即可。"
                                   % (_first_event_detail(prefetch) or "loop detected",
                                      len(tried)))
-                if rec_kind == "transient" and attempt < attempt_cap:
+                if not stall_retry and rec_kind == "transient" and attempt < attempt_cap:
                     delay = _first_event_recovery_plan(
                         recovery_state, retry_after=_first_event_retry_after(resp))
                     if delay is not None:
@@ -4008,6 +4139,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                                        rec_code, delay, recovery_state["attempts"], acc.id)
                         await asyncio.sleep(delay)
                         continue
+            except stall_recovery.Blocked:
+                raise
             except client.UpstreamError as exc:
                 observe.safe(observation, "upstream_error", exc.status)
                 last_error = f"{exc.status} {exc.body[:120]}"
@@ -4060,7 +4193,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 顺手把模型清单重同步一次：下次请求就能在控制台上看到新模型。
                     _schedule_model_resync()
                     return failed(404, "model_not_available", message, error=detail)
-                if _is_loop_text(exc.body) and _recovery_request_allowed(body):
+                if not stall_retry and _is_loop_text(exc.body) and _recovery_request_allowed(body):
                     # 站点通道路由回环：坏的是「那条通道」，不是这个号。
                     # 换成另一个号（=另一条通道）通常立刻就好，所以给很短的冷却 +
                     # 更宽的重试预算，让客户端表现为「卡一下接着跑」而不是「任务直接死」。
@@ -4128,8 +4261,10 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                               + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
             except ContextBudgetExceeded as exc:
                 # 发送前就地拒绝：不冷却账号、不重试（换哪个号都装不下）
-                return failed(413, "context_length_exceeded", str(exc),
-                              typ="invalid_request_error")
+                rejected = failed(413, "context_length_exceeded", str(exc),
+                                  typ="invalid_request_error")
+                rejected.headers["x-should-retry"] = "false"
+                return rejected
             except Exception as exc:
                 observe.safe(observation, "transport_error", exc, stage="connect")
                 if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
@@ -4140,7 +4275,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 # 借鉴 magpie 的预头连接恢复：响应头还没到就 RST/断开时，上游通常还没
                 # 开始生成。给一次 1.2s 后的补试（不罚号 3 分钟冷却、不占换号预算）；
                 # 只补一次，避免连续坏链路把请求拖成死循环。超时错误不重放。
-                if (not transport_retried and _is_preheader_connection_error(exc)
+                if (not stall_retry and not transport_retried and _is_preheader_connection_error(exc)
                         and path.endswith("/responses")):
                     transport_retried = True
                     tried.discard(acc.id)
@@ -4215,6 +4350,18 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     release()
                     await _await_cleanup(finish_balance_owned())
 
+            if stall_retry:
+                fold_headers["X-Xingchi-Stall-Recovery"] = "folded"
+            if retry_id and not stall_retry:
+                def remember_stall():
+                    calls = 0
+                    if (response_state.get("reasoning_only_stall") and _tool_headroom()
+                            and _compaction_policy()[0] == "fold"):
+                        floor = turn_guard.tail(True) if turn_guard.enabled() else max(65, compaction.env_tail_calls())
+                        calls = stall_recovery.eligible_calls(body, upstream_body, floor)
+                    stall_recovery.turns.remember(retry_id, stall_recovery.STALLED, calls=calls)
+                response_state["on_stall"] = remember_stall
+
             finished = False
             def finish_owned(_lease=lease, _acc=acc, _usage=usage_sink,
                              _borrowed=info.get("affinity_borrowed", False),
@@ -4230,6 +4377,16 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 finished = True
                 balance_invalidated = False
                 try:
+                    pending_stall = response_state.pop("on_stall", None)
+                    deadline = (getattr(request, "scope", None) or {}).get("_mh_sse_timed_out")
+                    if deadline is not None and deadline.is_set() and not response_state.get("terminal_received"):
+                        response_state.update(status="failed", error_kind="request_timeout")
+                    if stall_retry:
+                        stall_recovery.turns.finish(retry_id)
+                    elif retry_id and response_state.get("error_kind") == "request_timeout":
+                        stall_recovery.turns.remember(retry_id, "request_timeout")
+                    elif pending_stall and response_state.get("error_kind") == stall_recovery.STALLED:
+                        stall_recovery.turns.remember(retry_id, stall_recovery.STALLED)
                     if not response_state.get("status") and not response_state.get("terminal_received"):
                         # 与 `_relay` 的收尾口径一致：客户端断开要落成失败，
                         # 不能是「0 token 的成功」。见 `_relay` 里的长注释。
@@ -4271,6 +4428,10 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             return out
         return failed(503, "no_account", _no_account_message(
             last_error=last_error or "重试次数已达上限", tried=tried))
+    except stall_recovery.Blocked as exc:
+        result = failed(409, exc.code, str(exc), typ="invalid_request_error")
+        result.headers["x-should-retry"] = "false"
+        return result
     except asyncio.CancelledError:
         observe.safe(observation, "finish", "cancelled")
         raise
@@ -4278,9 +4439,13 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
         observe.safe(observation, "finish", "error")
         raise
     finally:
+        if retry_token is not None:
+            _STALL_RETRY.reset(retry_token)
         _STATEFUL_OWNER.reset(owner_token)
         _PREPARATION_OBSERVER.reset(observer_token)
         if not observation_deferred:
+            if stall_retry:
+                stall_recovery.turns.finish(retry_id)
             release()
             await close_owned()
             observe.safe(observation, "finish", "eof")

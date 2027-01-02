@@ -15,6 +15,9 @@ from admin.platform.xingchi import gateway as g
 
 API_CONTRACT = {
     "GATEWAY_CALL_LIMIT": False,
+    "_strict_budget_enabled": True,
+    "fold_tools_enabled": True,
+    "shrink_tail_enabled": True,
     "count_model_turns": True,
     "count_model_runs": True,
     "count_tool_calls": True,

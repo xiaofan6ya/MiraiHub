@@ -23,12 +23,13 @@
 除了丢更早的历史没有第二条路 —— 客户端（Codex）自己也是这么做的。
 所以这里的裁剪遵循三条：
 
-  1. 只从头丢，**保留 developer/system 前缀**（角色设定）与**尾部全部**（当前任务）；
+  1. 优先省略完整旧轮，保留控制项、当前任务和最新一组工具回执；
   2. 丢掉一条 `function_call` 就同时丢掉它的 `*_output`，不留悬空配对；
   3. 被丢的部分用**一条显式的 developer 消息**说明省略了多少条 —— 让模型
      知道「之前的东西不在上下文里」，而不是假装那些历史从未存在。
 
-宁可显式说「被省略」也不造假工具结果：这是与 `compaction` 一致的底线。
+当前任务自身过大时，折叠工具开关允许时可节选早期工具文本，保留原始配对与首尾片段。
+不伪造执行结果，不改写最近一组并行结果、工具参数、用户输入、图片或原始历史。
 
 ## 开关
 
@@ -40,13 +41,15 @@
 
 估算为什么要保守：中英混排在不同分词器上的 token 密度差距明显。用 3.0
 字符/token 意味着「估算值 ≥ 真实值」，宁可多裁一点也不会把上游喂爆。
-内联图片的 base64 长度只代表文件编码体积，不参与文本字符估算，单独按视觉预算计。
+内联图片的 base64 长度只代表文件编码体积，较大的内联图片按视觉预算封顶。
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+
+from admin.platform.xingchi import compaction, turn_guard
 
 logger = logging.getLogger("admin.platform.xingchi.fit_context")
 
@@ -109,15 +112,6 @@ def should_send_anyway(stats: dict) -> bool:
         return False
     return before <= budget * force_send_ratio()
 
-#: 前缀角色：这些条目是「角色设定」，永远保留
-_PREFIX_ROLES = frozenset({"developer", "system"})
-
-#: 工具调用 / 结果配对
-_CALL_TYPES = frozenset({"function_call", "custom_tool_call", "shell_call",
-                         "local_shell_call", "apply_patch_call", "computer_call",
-                         "mcp_call", "multi_agent_call", "web_search_call",
-                         "file_search_call", "image_generation_call",
-                         "code_interpreter_call", "tool_call"})
 
 _TRIM_NOTE = ("[网关裁剪] 为适配上游上下文窗口，已省略更早的 %d 条历史"
               "（约 %d token）。被省略的内容不在本次上下文里；"
@@ -193,9 +187,10 @@ def _is_inline_base64_image(value) -> bool:
     return header_end > 0 and value[:header_end].lower().endswith(";base64")
 
 
-def _inline_image_marker() -> str:
-    # 这里只构造**用于计数的副本**，绝不会写回或发送给上游。
-    return "i" * int(INLINE_IMAGE_TOKEN_BUDGET * chars_per_token())
+def _image_estimate_url(value: str) -> str:
+    """Use the visual cap only when an encoded image exceeds that estimate."""
+    cap = int(INLINE_IMAGE_TOKEN_BUDGET * chars_per_token())
+    return "i" * cap if len(value) > cap else value
 
 
 def _visual_estimate_value(value):
@@ -206,12 +201,13 @@ def _visual_estimate_value(value):
         return value
     estimated = {}
     for key, item in value.items():
-        if key == "image_url" and _is_inline_base64_image(item):
-            estimated[key] = _inline_image_marker()
-        elif (key == "image_url" and isinstance(item, dict)
+        if (value.get("type") in ("image_url", "input_image", "output_image")
+                and key == "image_url" and _is_inline_base64_image(item)):
+            estimated[key] = _image_estimate_url(item)
+        elif (value.get("type") == "image_url" and key == "image_url" and isinstance(item, dict)
               and _is_inline_base64_image(item.get("url"))):
             # Chat Completions 形态：image_url={"url": "data:image/...", ...}
-            estimated[key] = dict(item, url=_inline_image_marker())
+            estimated[key] = dict(item, url=_image_estimate_url(item["url"]))
         else:
             estimated[key] = _visual_estimate_value(item)
     return estimated
@@ -249,59 +245,156 @@ def estimate_tokens(body: dict) -> int:
     return int(body_chars(body) / chars_per_token()) + 1
 
 
-def body_bytes(body: dict) -> int:
+def body_bytes(body) -> int:
     """UTF-8 wire size, including envelope, tools and instructions."""
     return len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
 
 
-def _is_prefix_item(item) -> bool:
-    return isinstance(item, dict) and str(item.get("role") or "") in _PREFIX_ROLES
+_TEXT_RECEIPTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}
 
 
-def _call_id(item) -> str:
-    if not isinstance(item, dict):
-        return ""
-    return str(item.get("call_id") or item.get("id") or "")
+def _older_outputs(items: list) -> list[int]:
+    """Only complete, unreferenced receipts before the latest tool batch."""
+    if not compaction.fold_tools_enabled() or compaction.validate(items):
+        return []
+    batches = turn_guard.tool_batches(items)
+    protected = turn_guard.protected_indices(items)
+    return [out for batch in batches[:-1] for call, out in batch
+            if call not in protected and out not in protected
+            and compaction._type_of(items[out]) in _TEXT_RECEIPTS]
 
 
-def _output_for(item) -> str:
-    if not isinstance(item, dict):
-        return ""
-    if str(item.get("type") or "").endswith("_output"):
-        return _call_id(item)
-    return ""
+def _excerpt(text: str, edge: int) -> str:
+    if not isinstance(text, str) or len(text) <= edge * 2 + 128:
+        return text
+    omitted = len(text) - edge * 2
+    return (text[:edge] + f"\n[网关节选] 早期工具回显中间省略了 {omitted} 个字符，"
+            "如需细节请重新读取原始资料。\n" + text[-edge:])
 
 
-def _is_output(item) -> bool:
-    return bool(_output_for(item))
+def _shorten(item: dict, edge: int) -> dict:
+    value = item.get("output")
+    if isinstance(value, str):
+        new = _excerpt(value, edge)
+    elif isinstance(value, list):
+        new = [dict(part, text=_excerpt(part["text"], edge))
+               if isinstance(part, dict) and set(part) == {"type", "text"}
+               and part["type"] in ("input_text", "text", "output_text")
+               and isinstance(part["text"], str) else part for part in value]
+    else:
+        return item
+    return item if new == value else dict(item, output=new)
 
 
-def _is_call(item) -> bool:
-    return isinstance(item, dict) and str(item.get("type") or "") in _CALL_TYPES
+def fit_tool_archive(original: dict, packed: dict, *, stalled=False) -> tuple[dict, int]:
+    """Only excerpt newly archived outputs with a provably completed pair.
 
-
-# ---------------------------------------------------------------------------
-# 裁剪
-# ---------------------------------------------------------------------------
-def _drop_range(items: list, start: int, count: int) -> tuple[list, int]:
-    """丢掉 `items[start:start+count]`，并顺手清理因此悬空的工具配对。
-
-    返回 (新列表, 实际丢掉的条数)。**不碰**配对完整的工具调用。
+    Quoting old results can push a fold over the budget. A stalled request
+    must also shrink compared to both the initial and the folded request.
     """
-    dropped = items[start:start + count]
-    if not dropped:
-        return items, 0
-    keep = items[:start] + items[start + count:]
-    dropped_calls = {_call_id(it) for it in dropped if _is_call(it)}
-    dropped_outputs = {_output_for(it) for it in dropped if _is_output(it)}
-    cleaned = []
-    for item in keep:
-        if _is_call(item) and _call_id(item) in dropped_outputs:
-            continue  # 结果已被丢掉，留着调用只会让上游报配对错误
-        if _is_output(item) and _output_for(item) in dropped_calls:
-            continue  # 调用已被丢掉，孤立的输出同样非法
-        cleaned.append(item)
-    return cleaned, len(items) - len(cleaned)
+    if (mode() != "trim" or not compaction.fold_tools_enabled()
+            or not isinstance(original.get("input"), list) or not isinstance(packed.get("input"), list)):
+        return packed, 0
+    budget = budget_tokens(packed.get("model") or "")
+    limit = max_bytes()
+    before = estimate_tokens(packed)
+    if not stalled and before <= budget and (not limit or body_bytes(packed) <= limit):
+        return packed, 0
+    source = original["input"]
+    eligible = set(_older_outputs(source))
+    originals = {id(item) for item in source}
+    archives = []
+    for pos, item in enumerate(packed["input"]):
+        if id(item) in originals or not isinstance(item, compaction.ToolHistoryMessage):
+            continue
+        rows = json.loads(item["content"][0]["text"])["past_tool_records"]
+        selected = [i for i, row in enumerate(rows) if len(row) == 2 and row[0] in eligible
+                    and row[1] == source[row[0]]]
+        if selected:
+            archives.append((pos, rows, selected))
+    if not archives:
+        return packed, 0
+    if stalled:
+        budget = min(budget, before - 1, estimate_tokens(original) - 1)
+    for edge in (1536, 384, 96):
+        items = list(packed["input"])
+        shortened = 0
+        for pos, rows, selected in archives:
+            revised = list(rows)
+            for i in selected:
+                index, event = rows[i]
+                new = _shorten(event, edge)
+                if new is not event:
+                    revised[i] = [index, new]
+                    shortened += 1
+            if revised != rows:
+                text = compaction._j({"past_tool_records": revised})
+                items[pos] = compaction.ToolHistoryMessage(
+                    items[pos], content=[{"type": "input_text", "text": text}])
+        if not shortened:
+            continue
+        candidate = dict(packed, input=items)
+        if (estimate_tokens(candidate) <= budget and (not limit or body_bytes(candidate) <= limit)
+                and not compaction.validate(items)):
+            return candidate, shortened
+    return packed, 0
+
+
+def _fit_receipts(body, stats, segments, costs, ratio, byte_limit, *, whole=False):
+    """Excerpt older complete text receipts before sacrificing any user instructions."""
+    items = body["input"]
+    cut = 0 if whole else segments[-1][0]
+    prefix = [x for x in items[:cut] if compaction.is_archive_control(x)]
+    dropped = cut - len(prefix)
+    if dropped:
+        omitted = sum(costs[i] for segment in segments[:-1] for i in segment)
+        prefix.append(_trim_note(dropped, int(omitted / ratio)))
+    active = items[cut:]
+    eligible = _older_outputs(active)
+    if not eligible:
+        return body, stats
+    candidate = dict(body, input=prefix + active)
+    chars = body_chars(candidate)
+    wire = body_bytes(candidate) if byte_limit else 0
+    budget = stats["budget"]
+    # Prefer stable excerpts of the oldest receipts. Leave room for the next
+    # tool response, but a fit at the exact configured ceiling is also valid.
+    target = budget - min(8192, budget // 20)
+    shortened = set()
+    for edge in (1536, 384, 96):
+        for i in eligible:
+            index = len(prefix) + i
+            old = candidate["input"][index]
+            new = _shorten(active[i], edge)
+            if new is active[i]:
+                continue
+            chars -= _item_chars(old) - _item_chars(new)
+            if byte_limit:
+                wire -= body_bytes(old) - body_bytes(new)
+            candidate["input"][index] = new
+            shortened.add(i)
+            if int(chars / ratio) + 1 <= target and wire <= byte_limit:
+                break
+        if int(chars / ratio) + 1 <= budget and wire <= byte_limit:
+            break
+    if not shortened:
+        return body, stats
+    retained = body_chars(candidate)
+    after = int(retained / ratio) + 1
+    # A receipt-only excerpt retains its original task. Dropping any whole
+    # turns must also pass the normal retention floor after all excerpts.
+    if ((dropped and retained < (body_chars(dict(body, input=None)) + sum(costs)) * MIN_RETAIN_RATIO)
+            or after > budget or (byte_limit and body_bytes(candidate) > byte_limit)
+            or compaction.validate(candidate["input"])):
+        return body, stats
+    return candidate, dict(stats, action="trimmed", dropped_items=dropped,
+                           shortened_outputs=len(shortened), after_tokens=after,
+                           byte_limit_exceeded=False)
+
+
+def _trim_note(count: int, tokens: int) -> dict:
+    return {"type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": _TRIM_NOTE % (count, tokens)}]}
 
 
 def fit(body: dict) -> tuple[dict, dict]:
@@ -309,96 +402,84 @@ def fit(body: dict) -> tuple[dict, dict]:
 
     统计字段：`action`（kept / trimmed / over）、`before_tokens`、`after_tokens`、
     `dropped_items`、`budget`。`action=over` 表示裁到只剩尾部也装不下 —— 调用方
-    应当**在发上游之前**直接拒绝。
+    应当调用 should_send_anyway 决定是否允许估算误差。
     """
-    budget = budget_tokens(body.get("model") if isinstance(body, dict) else "")
-    stats = {"action": "kept", "budget": budget,
-             "before_tokens": estimate_tokens(body), "after_tokens": 0,
-             "dropped_items": 0}
+    budget = budget_tokens(body.get("model") or "")
     items = body.get("input")
+    ratio = chars_per_token()
+    if isinstance(items, list):
+        costs = [_item_chars(item) for item in items]
+        chars = body_chars(dict(body, input=None)) + sum(costs)
+    else:
+        chars = body_chars(body)
+    before = int(chars / ratio) + 1
     byte_limit = max_bytes()
-    stats["byte_limit_exceeded"] = bool(byte_limit and body_bytes(body) > byte_limit)
-    if not isinstance(items, list) or len(items) <= 1:
-        stats["after_tokens"] = stats["before_tokens"]
-        # 只有一条历史且它本身就超预算：没有可裁的东西，直接判 over
-        if stats["before_tokens"] > stats["budget"] or stats["byte_limit_exceeded"]:
-            stats["action"] = "over"
+    byte_over = bool(byte_limit and body_bytes(body) > byte_limit)
+    stats = {"action": "kept", "budget": budget, "before_tokens": before,
+             "after_tokens": before, "dropped_items": 0, "byte_limit_exceeded": byte_over}
+    if before <= budget and not byte_over:
         return body, stats
 
-    limit_chars = int(budget * chars_per_token())
-    chars = body_chars(body)
-    within = chars <= limit_chars and not stats["byte_limit_exceeded"]
-    if within:
-        stats["after_tokens"] = stats["before_tokens"]
+    # All exits until a complete candidate is certified preserve the whole
+    # original body. A retained receipt without its task is not useful context.
+    stats["action"] = "over"
+    if mode() != "trim" or not isinstance(items, list) or len(items) <= 1:
         return body, stats
-    if mode() == "reject":
-        stats.update(action="over", after_tokens=stats["before_tokens"])
+    segments = compaction.history_segments(items)
+    if not segments:
         return body, stats
-
-    # 前缀（角色设定）永远保留；尾部从后往前装，装不下为止。
-    prefix_end = 0
-    while prefix_end < len(items) and _is_prefix_item(items[prefix_end]):
-        prefix_end += 1
-    prefix = items[:prefix_end]
-    prefix_chars = sum(_item_chars(item) for item in prefix)
-    overhead_chars = chars - sum(_item_chars(item) for item in items)
-    note_reserve = {"type": "message", "role": "developer",
-                    "content": [{"type": "input_text", "text": _TRIM_NOTE % (
-                        len(items), stats["before_tokens"])}]}
-    budget_chars = limit_chars - prefix_chars - overhead_chars - _item_chars(note_reserve)
-    if budget_chars <= 0:
-        stats.update(action="over", after_tokens=stats["before_tokens"])
-        return body, stats
-
-    tail: list = []
-    used = 0
-    wire_base = dict(body, input=prefix)
-    wire_used = (body_bytes(wire_base)
-                 + len(json.dumps(note_reserve, ensure_ascii=False).encode("utf-8")) + 2
-                 if byte_limit else 0)
-    for item in reversed(items[prefix_end:]):
-        cost = _item_chars(item)
-        wire_cost = (len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 2
-                     if byte_limit else 0)
-        if tail and (used + cost > budget_chars
-                     or byte_limit and wire_used + wire_cost > byte_limit):
+    # Native compaction triggers and a local checkpoint must remain attached
+    # to the task they describe, even after a live configuration change.
+    protected = any(isinstance(item, compaction.CheckpointMessage)
+                    or compaction._type_of(item) in compaction._SKIP_TYPES for item in items)
+    if turn_guard.enabled() or protected:
+        intact, result = _fit_receipts(body, stats, segments, costs, ratio, byte_limit, whole=True)
+        if result["action"] == "trimmed":
+            return intact, result
+        if protected:
+            return body, stats
+    reserve = _trim_note(len(items), before)
+    reserved_chars = _item_chars(reserve)
+    # Count every control in place, even when it was injected between turns.
+    # User turns contribute additive per-item costs and always move as a unit.
+    used = chars - sum(costs[i] for segment in segments for i in segment)
+    wire_used = 0
+    if byte_limit:
+        controls = [item for item in items if compaction.is_archive_control(item)]
+        wire_used = body_bytes(dict(body, input=controls + [reserve]))
+    cut = len(items)
+    for segment in reversed(segments):
+        extra = sum(costs[idx] for idx in segment)
+        if int((used + reserved_chars + extra) / ratio) + 1 > budget:
             break
-        # 第一条（也就是最后一条历史）无论如何都留：它的语义不能被裁掉
-        tail.append(item)
-        used += cost
-        wire_used += wire_cost
-    tail.reverse()
-    if len(tail) >= len(items) - prefix_end:
-        stats["after_tokens"] = stats["before_tokens"]
-        # 只有一条历史且它本身就超预算：没有可裁的东西了，直接判 over
-        if stats["before_tokens"] > stats["budget"] or stats["byte_limit_exceeded"]:
-            stats["action"] = "over"
+        if byte_limit:
+            # The note ensures this JSON array already has at least one element.
+            wire_used += sum(body_bytes(items[idx]) + 2 for idx in segment)
+            if wire_used > byte_limit:
+                break
+        used += extra
+        cut = segment[0]
+    if cut == len(items):
+        fitted, result = _fit_receipts(body, stats, segments, costs, ratio, byte_limit)
+        if result["action"] == "trimmed" or turn_guard.enabled() or len(segments) == 1:
+            return fitted, result
+        # A single very large result can dwarf all other items. If dropping
+        # turns would erase the conversation, try keeping every user message.
+        return _fit_receipts(body, stats, segments, costs, ratio, byte_limit, whole=True)
+    prefix = [item for item in items[:cut] if compaction.is_archive_control(item)]
+    dropped = cut - len(prefix)
+    if not dropped:
         return body, stats
-
-    dropped = len(items) - len(prefix) - len(tail)
-    if dropped <= 0:
-        stats["after_tokens"] = stats["before_tokens"]
+    note = _trim_note(dropped, int((chars - used) / ratio))
+    new_body = dict(body, input=prefix + [note] + items[cut:])
+    after_chars = used + _item_chars(note)
+    after_tokens = int(after_chars / ratio) + 1
+    if (after_chars < chars * MIN_RETAIN_RATIO or after_tokens > budget
+            or (byte_limit and body_bytes(new_body) > byte_limit)
+            or compaction.validate(new_body["input"])):
         return body, stats
-    # 用统一的「丢中间 + 清悬空配对」路径，别让裁剪边界留下孤立的工具结果
-    kept_items, dropped = _drop_range(items, prefix_end, dropped)
-    note = {"type": "message", "role": "developer",
-            "content": [{"type": "input_text", "text": _TRIM_NOTE % (
-                dropped, max(0, stats["before_tokens"] - int(used / chars_per_token())))}]}
-    new_items = kept_items[:prefix_end] + [note] + kept_items[prefix_end:]
-    new_body = dict(body)
-    new_body["input"] = new_items
-    after_tokens = estimate_tokens(new_body)
     stats.update(action="trimmed", after_tokens=after_tokens,
-                 dropped_items=dropped)
-    # 裁掉 90% 以上等于「把对话删空」：那种回答没有意义，不如直接判 over
-    # 让客户端自己新开会话。真实场景（5.7 MB → 1.3 MB）保留 ~24%，不会被误判。
-    if body_chars(new_body) < chars * MIN_RETAIN_RATIO:
-        stats["action"] = "over"
-        return body, stats
-    if after_tokens > stats["budget"] or byte_limit and body_bytes(new_body) > byte_limit:
-        stats["action"] = "over"
-        return body, stats
-    stats["byte_limit_exceeded"] = False
+                 dropped_items=dropped, byte_limit_exceeded=False)
     return new_body, stats
 
 
@@ -409,11 +490,10 @@ def guard_message(stats: dict) -> str:
                 "请缩短输入、工具定义或历史。" % max_bytes())
     before = stats.get("before_tokens") or 0
     budget = stats.get("budget") or 0
-    ratio = (before / budget) if budget else 0
     if mode() == "reject":
         return ("prompt 估算 %d token，超过严格预算 %d token；请缩短输入或调整 "
                 "XINGCHI_CONTEXT_TOKENS。" % (before, budget))
-    return ("prompt 估算 %d token，是预算 %d token 的 %.1f 倍（估算按 %.1f 字符/token，"
-            "偏保守；%.1f 倍以内会照发让上游判）。请新开会话或删减历史，"
-            "也可调大 XINGCHI_CONTEXT_TOKENS。"
-            % (before, budget, ratio, chars_per_token(), force_send_ratio()))
+    return ("prompt 估算 %d token，预算 %d token，超过估算放行上限 %d token。"
+            "保留当前任务和最近一组工具结果后仍无法安全缩小请求。"
+            "请缩小单次工具输出或输入，或交接至新会话。"
+            % (before, budget, int(budget * force_send_ratio())))

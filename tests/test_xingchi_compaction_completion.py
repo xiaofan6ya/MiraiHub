@@ -411,3 +411,33 @@ def test_history_reasoning_items_never_reach_upstream(transport, monkeypatch):
     sent = transport.sent[-1]["input"]
     assert all(item.get("type") != "reasoning" for item in sent)
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("limit", ["bytes", "token"])
+def test_oversize_current_task_returns_413_without_open_or_retry(transport, monkeypatch, stream, limit):
+    monkeypatch.setenv("XINGCHI_FIT_CONTEXT", "reject")
+    if limit == "bytes":
+        monkeypatch.setenv("XINGCHI_MAX_PROMPT_BYTES", "2200")
+    else:
+        monkeypatch.setenv("XINGCHI_CONTEXT_TOKENS", "1000")
+    response = transport.http.post("/v1/responses", json={"input": "中文" * 2300, "stream": stream})
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "context_length_exceeded"
+    assert response.headers["x-should-retry"] == "false"
+    assert transport.sent == [] and transport.bills == []
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_opt_in_checkpoint_and_actual_receipt(transport, monkeypatch, stream):
+    monkeypatch.setenv("XINGCHI_TURN_GUARD", "checkpoint")
+    monkeypatch.setenv("XINGCHI_STRICT_BUDGET", "0")
+    monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
+    items = history(87)
+    response = transport.http.post("/v1/responses", json={"input": items, "stream": stream})
+    assert response.status_code == 200
+    sent, = transport.sent
+    assert c.count_tool_calls(sent["input"]) == 31
+    assert sent["input"][0] == items[0] and sent["input"][-62:] == items[-62:]
+    assert not c.validate(sent["input"])
+    assert response.headers["x-xingchi-compaction"] == "31/86"
